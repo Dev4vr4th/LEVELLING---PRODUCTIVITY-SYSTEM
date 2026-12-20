@@ -143,6 +143,16 @@ body{
 .gear-bonus-strip{ display:flex; gap:6px; margin-top:10px; flex-wrap:wrap; }
 .gear-chip{ font-family:var(--mono); font-size:9.5px; padding:3px 7px; border:1px solid var(--line-bright); color:var(--good); background:rgba(61,220,151,.08); white-space:nowrap;}
 
+/* ---------- social / leaderboard ---------- */
+.lb-row{ display:flex; align-items:center; gap:10px; padding:9px 4px; border-bottom:1px solid var(--line); font-size:13px; }
+.lb-row.me{ background:rgba(91,140,255,.10); border-radius:6px; padding-left:8px; padding-right:8px; }
+.lb-pos{ width:26px; text-align:center; font-family:var(--mono); font-size:12px; color:var(--ink-faint); }
+.lb-pos.p1{ color:#f4d35e; } .lb-pos.p2{ color:#cfd6e4; } .lb-pos.p3{ color:#d9915a; }
+.lb-badge{ width:24px; height:24px; border-radius:6px; border:1px solid currentColor; display:flex; align-items:center; justify-content:center; font-family:var(--mono); font-size:12px; font-weight:700; flex:none; }
+.lb-name{ flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--ink); }
+.lb-name small{ color:var(--ink-faint); font-family:var(--mono); font-size:10px; margin-left:6px; }
+.lb-score{ font-family:var(--mono); font-size:12.5px; color:var(--blue); }
+
 /* ---------- tabs ---------- */
 .tabbar{
   display:flex; border-top:1px solid var(--line); background:var(--void-2);
@@ -613,7 +623,16 @@ body{
 /* =====================================================================
    GUIDED TOUR (added) — styled to match the app's own buttons, toasts and panels
    ===================================================================== */
-.sb-right{ display:flex; align-items:center; gap:12px; }
+.sb-right{ display:flex; align-items:center; gap:10px; }
+#lb-open-btn{
+  width:32px; height:32px; padding:0; border-radius:50%; flex:none;
+  display:flex; align-items:center; justify-content:center; cursor:pointer;
+  border:1px solid var(--line-bright); background:var(--panel-2); color:var(--ink); transition:.15s;
+}
+#lb-open-btn svg{ width:17px; height:17px; }
+#lb-open-btn:hover, #lb-open-btn.on{ border-color:var(--blue); color:var(--blue); }
+#lb-open-btn.on{ box-shadow:0 0 8px var(--blue-glow); }
+#lb-open-btn:active{ transform:scale(.94); }
 #tour-help-btn{
   font-family:var(--mono); font-size:11px; letter-spacing:.08em; text-transform:uppercase;
   padding:6px 11px; border:1px solid var(--line-bright); background:var(--panel-2); color:var(--ink);
@@ -816,7 +835,8 @@ body{
     sendPasswordResetEmail, onAuthStateChanged, signOut
   } from "https://www.gstatic.com/firebasejs/12.17.1/firebase-auth.js";
   import {
-    getFirestore, doc, getDoc, setDoc, onSnapshot, serverTimestamp
+    getFirestore, doc, getDoc, setDoc, onSnapshot, serverTimestamp,
+    collection, query, orderBy, limit, getDocs, deleteDoc
   } from "https://www.gstatic.com/firebasejs/12.17.1/firebase-firestore.js";
 
   const firebaseConfig = {
@@ -882,6 +902,31 @@ body{
       });
     },
 
+    // ---- Global leaderboard (public, opt-in; see firestore.rules) ----
+    publishLeaderboard: async (entry, weekId) => {
+      const user = fbAuth.currentUser;
+      if(!user) throw new Error('Not signed in');
+      const data = Object.assign({}, entry, { uid: user.uid, updatedAt: serverTimestamp() });
+      await Promise.all([
+        setDoc(doc(fbDb, 'leaderboard_alltime', user.uid), data),
+        setDoc(doc(fbDb, 'leaderboard_weekly', weekId, 'entries', user.uid), data)
+      ]);
+    },
+    fetchLeaderboard: async (kind, weekId, n) => {
+      const col = kind === 'weekly'
+        ? collection(fbDb, 'leaderboard_weekly', weekId, 'entries')
+        : collection(fbDb, 'leaderboard_alltime');
+      const field = kind === 'weekly' ? 'weekXp' : kind === 'streak' ? 'longestStreak' : 'lifetimeXp';
+      const snap = await getDocs(query(col, orderBy(field, 'desc'), limit(n || 50)));
+      return snap.docs.map(d => d.data());
+    },
+    removeFromLeaderboard: async (weekIds) => {
+      const user = fbAuth.currentUser;
+      if(!user) return;
+      await deleteDoc(doc(fbDb, 'leaderboard_alltime', user.uid));
+      for(const w of weekIds){ await deleteDoc(doc(fbDb, 'leaderboard_weekly', w, 'entries', user.uid)); }
+    },
+
     // Live updates: fires callback(data) whenever another device writes a change to this
     // user's doc — skips updates this same device just wrote itself (see DEVICE_ID above),
     // and skips the initial snapshot fetch on subscribe (that's what loadCloudState /
@@ -933,7 +978,7 @@ body{
   <div class="statusbar">
     <div class="sb-top">
       <div class="sb-title">THE SYSTEM // <b id="hud-name">HUNTER</b></div>
-      <div class="sb-right"><button type="button" id="tour-help-btn" aria-label="Open the guided tour">? Guide</button><div class="sb-gold">◆ <span id="hud-gold">0</span></div></div>
+      <div class="sb-right"><button type="button" id="lb-open-btn" aria-label="Open global rankings" title="Rankings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="M12 1.8l1.05 2.1 2.3.33-1.67 1.62.4 2.3L12 7l-2.08 1.15.4-2.3L8.65 4.23l2.3-.33z"/><rect x="9.2" y="10" width="5.6" height="11"/><rect x="3" y="14" width="5.6" height="7"/><rect x="15.4" y="16.5" width="5.6" height="4.5"/></svg></button><button type="button" id="tour-help-btn" aria-label="Open the guided tour">? Guide</button><div class="sb-gold">◆ <span id="hud-gold">0</span></div></div>
     </div>
     <div class="rankplate" id="rankplate">
       <div class="rank-badge" id="rank-badge">E</div>
@@ -996,6 +1041,7 @@ body{
       <div class="tick-bl"></div><div class="tick-br"></div>
       <div class="sys-label">Generated Routine</div>
       <div id="split-content"></div>
+      <div id="split-health-note" style="font-size:11.5px; color:var(--ink-dim); margin-top:12px; line-height:1.5;"></div>
       <button class="btn primary full" style="margin-top:12px;" id="regen-split">Regenerate Split</button>
       <button class="btn full" style="margin-top:8px; display:none;" id="log-split-btn">Log as Today's Workout</button>
     </div>
@@ -1108,6 +1154,41 @@ body{
     <div id="boss-list"></div>
   </div>
 
+  <!-- ============ SOCIAL VIEW ============ -->
+  <div class="view" id="view-social">
+    <div class="section-title"><span class="t">Hunter Rankings</span><a id="lb-refresh" style="display:none;">↻ Refresh</a></div>
+    <div class="sys-panel" id="lb-panel">
+      <div class="tick-bl"></div><div class="tick-br"></div>
+
+      <div id="lb-gate" style="display:none;">
+        <p style="font-size:12.5px; color:var(--ink-dim); line-height:1.6; margin-bottom:12px;">
+          Rankings need a free account so hunters can be compared. Sign in under <b>Profile → Cloud Sync</b>, then come back here.
+        </p>
+        <button class="btn primary full" id="lb-goto-profile">Go to Cloud Sync</button>
+      </div>
+
+      <div id="lb-optin" style="display:none;">
+        <div class="sys-label">Join the Global Rankings</div>
+        <p style="font-size:12.5px; color:var(--ink-dim); line-height:1.6; margin-bottom:12px;">
+          Compete on weekly XP, lifetime XP and best streak. Only your <b>codename, rank, level, XP and streak</b> become visible to other hunters — never your email, weight, workouts or anything else. You can leave anytime and your entry is deleted.
+        </p>
+        <div style="font-family:var(--mono); font-size:11.5px; color:var(--ink-dim); margin-bottom:12px;">Shown as: <b id="lb-optin-name" style="color:var(--blue);"></b> <span style="color:var(--ink-faint);">(change it in Profile)</span></div>
+        <button class="btn primary full" id="lb-join">Join Rankings</button>
+      </div>
+
+      <div id="lb-board" style="display:none;">
+        <div class="preset-row" id="lb-tabs" style="margin-bottom:10px;">
+          <div class="preset-chip active" data-kind="weekly">This Week</div>
+          <div class="preset-chip" data-kind="alltime">All-Time</div>
+          <div class="preset-chip" data-kind="streak">Best Streak</div>
+        </div>
+        <div id="lb-list"></div>
+        <div id="lb-me-note" style="font-family:var(--mono); font-size:11px; color:var(--ink-faint); margin-top:10px; line-height:1.5;"></div>
+        <button class="btn full" id="lb-leave" style="margin-top:14px;">Leave Rankings</button>
+      </div>
+    </div>
+  </div>
+
   <!-- ============ ANALYTICS VIEW ============ -->
   <div class="view" id="view-stats">
     <div class="dcol">
@@ -1176,6 +1257,7 @@ body{
       <div class="profile-row"><span>Height</span><span id="prof-height"></span></div>
       <div class="profile-row"><span>Weight</span><span id="prof-weight"></span></div>
       <div class="profile-row"><span>Equipment</span><span id="prof-equip" style="cursor:pointer; color:var(--blue); text-decoration:underline; text-decoration-style:dotted;" title="Tap to change equipment"></span></div>
+      <div class="profile-row"><span>Health & Injuries</span><span id="prof-health" style="cursor:pointer; color:var(--blue); text-decoration:underline; text-decoration-style:dotted;" title="Tap to set injuries or limitations"></span></div>
       <div class="profile-row"><span>Training Days</span><span id="prof-freq" style="cursor:pointer; color:var(--blue); text-decoration:underline; text-decoration-style:dotted;" title="Tap to change which days the Training Split suggests a workout"></span></div>
       <div class="profile-row"><span>Rank</span><span id="prof-rank"></span></div>
       <div class="profile-row"><span>Level</span><span id="prof-level"></span></div>
@@ -1260,7 +1342,7 @@ body{
 
 <!-- ============ ONBOARDING ============ -->
 <div id="onboarding" style="display:none;">
-  <div class="ob-progress"><i id="p1"></i><i id="p2"></i><i id="p3"></i><i id="p4"></i></div>
+  <div class="ob-progress"><i id="p1"></i><i id="p2"></i><i id="p3"></i><i id="p4"></i><i id="p5"></i></div>
 
   <div class="ob-step active" data-step="1">
     <h1>SYSTEM INITIALIZATION</h1>
@@ -1287,6 +1369,26 @@ body{
   </div>
 
   <div class="ob-step" data-step="3">
+    <h1>HEALTH CHECK</h1>
+    <p class="sub">Any injuries, pain or physical limits? The System will keep risky moves out of your workouts and swap in safer ones. Select all that apply.</p>
+    <div class="choice-grid" id="ob-health">
+      <div class="choice" data-val="none">No injuries</div>
+      <div class="choice" data-val="knees">Knees</div>
+      <div class="choice" data-val="lowerback">Lower Back</div>
+      <div class="choice" data-val="shoulders">Shoulders</div>
+      <div class="choice" data-val="wrists">Wrists</div>
+      <div class="choice" data-val="elbows">Elbows</div>
+      <div class="choice" data-val="neck">Neck</div>
+      <div class="choice" data-val="hips">Hips</div>
+      <div class="choice" data-val="ankles">Ankles / Feet</div>
+      <div class="choice" data-val="cardio">Heart / Breathing</div>
+    </div>
+    <div class="choice" id="ob-lowimpact" style="margin-top:14px; text-align:center;">Low-impact only (no jumping)</div>
+    <div id="ob-lowimpact-hint" style="font-size:11px; color:var(--ink-faint); margin-top:6px; line-height:1.4;"></div>
+    <p style="font-size:11px; color:var(--ink-faint); margin-top:14px; line-height:1.5;">You can change this any time in Profile. This is general guidance, not medical advice — for a diagnosed injury, check with a doctor or physio.</p>
+  </div>
+
+  <div class="ob-step" data-step="4">
     <h1>BASELINE ASSESSMENT</h1>
     <p class="sub">Estimate your current physical limits. This calibrates your starting quests — answer honestly, not aspirationally.</p>
     <div class="field"><label>Max Push-ups (one set)</label><input type="number" id="ob-pushups" placeholder="e.g. 15"></div>
@@ -1301,7 +1403,7 @@ body{
     </div>
   </div>
 
-  <div class="ob-step" data-step="4">
+  <div class="ob-step" data-step="5">
     <h1>GOAL DECLARATION</h1>
     <p class="sub">What does the System optimize for?</p>
     <div class="choice-grid" id="ob-goal">
@@ -1502,7 +1604,7 @@ const BOSSES = [
 function defaultState(){
   return {
     onboarded:false,
-    profile:{ name:"Hunter", height:175, weight:70, age:25, equipment:[], goal:"balanced", baseline:{pushups:10,squats:15,cardio:"low"}, trainingDaysOfWeek:[1,2,4,5] },
+    profile:{ name:"Hunter", height:175, weight:70, age:25, equipment:[], goal:"balanced", baseline:{pushups:10,squats:15,cardio:"low"}, trainingDaysOfWeek:[1,2,4,5], health:{ injuries:[], lowImpact:null } },
     rank:"E", level:1, xp:0, gold:0,
     stats:{ STR:10, AGI:10, VIT:10, SEN:10 },
     statHistory:[],
@@ -1543,6 +1645,9 @@ function defaultState(){
     // a block only counts as done TODAY if lastCompletedDate === today.
     scheduleXpEarnedDate:null, scheduleXpEarnedToday:0, // resets daily
     perfectScheduleDayDate:null, // date string — the "Perfect Day" bonus is once/day
+    healthAsked:false, // the one-time "any injuries?" question has been shown
+    weekXpId:null, weekXp:0, // XP earned in the current Monday-based week, for the leaderboard
+    lbOptIn:false, // opted in to the public global leaderboard
     targetedWorkoutLoggedDate:null // date string — "Log This Workout" on the muscle-targeting tool is once/day
   };
 }
@@ -1608,6 +1713,7 @@ function save(skipCloudPush){
   // resolution, or a live update from another device) — pushing it right back up would
   // be a redundant no-op write at best, and at worst a source of needless round-trips.
   if(!skipCloudPush) scheduleCloudPush();
+  scheduleLeaderboardPush();
 }
 
 /* ======================= UTIL ======================= */
@@ -1708,15 +1814,18 @@ function checkAchievements(){
 const obSteps = Array.from(document.querySelectorAll('.ob-step'));
 let obIndex = 0;
 const obEquip = new Set();
+const obHealth = new Set();
+let obLowImpact = null; // null = never touched -> follow the automatic age/BMI suggestion
 let obGoal = null;
 
 function renderObProgress(){
-  for(let i=1;i<=4;i++) document.getElementById('p'+i).classList.toggle('done', i <= obIndex+1);
+  for(let i=1;i<=obSteps.length;i++) document.getElementById('p'+i).classList.toggle('done', i <= obIndex+1);
 }
 function showObStep(i){
   obSteps.forEach((s,idx)=> s.classList.toggle('active', idx===i));
   document.getElementById('ob-back').style.display = i===0 ? 'none':'block';
-  document.getElementById('ob-next').textContent = i===3 ? 'Begin Awakening' : 'Continue';
+  document.getElementById('ob-next').textContent = i===obSteps.length-1 ? 'Begin Awakening' : 'Continue';
+  if(i===2) updateObLowImpactHint();
   renderObProgress();
 }
 document.getElementById('ob-equip').addEventListener('click', e=>{
@@ -1725,6 +1834,41 @@ document.getElementById('ob-equip').addEventListener('click', e=>{
   const v = c.dataset.val;
   obEquip.has(v) ? obEquip.delete(v) : obEquip.add(v);
 });
+document.getElementById('ob-health').addEventListener('click', e=>{
+  const c = e.target.closest('.choice'); if(!c) return;
+  const v = c.dataset.val;
+  const grid = document.querySelectorAll('#ob-health .choice');
+  if(v === 'none'){
+    // "No injuries" is exclusive: it clears every specific area.
+    obHealth.clear();
+    grid.forEach(x=> x.classList.toggle('sel', x === c ? !c.classList.contains('sel') : false));
+    return;
+  }
+  document.querySelector('#ob-health .choice[data-val="none"]').classList.remove('sel');
+  c.classList.toggle('sel');
+  obHealth.has(v) ? obHealth.delete(v) : obHealth.add(v);
+});
+document.getElementById('ob-lowimpact').addEventListener('click', ()=>{
+  const el = document.getElementById('ob-lowimpact');
+  el.classList.toggle('sel');
+  obLowImpact = el.classList.contains('sel') ? true : false;
+});
+function obAutoLowImpactReason(){
+  const age = parseFloat(document.getElementById('ob-age').value) || 0;
+  const h = (parseFloat(document.getElementById('ob-height').value) || 0)/100;
+  const w = parseFloat(document.getElementById('ob-weight').value) || 0;
+  if(age >= 50) return 'age 50+';
+  if(h > 0 && w/(h*h) >= 32) return 'BMI 32+';
+  return null;
+}
+function updateObLowImpactHint(){
+  const reason = obAutoLowImpactReason();
+  const el = document.getElementById('ob-lowimpact');
+  if(obLowImpact === null) el.classList.toggle('sel', !!reason); // auto-suggest until the user decides
+  document.getElementById('ob-lowimpact-hint').textContent = reason
+    ? 'Recommended for you ('+reason+'). Tap to turn it off.'
+    : 'Good for joint pain, recovery, or getting back into training.';
+}
 document.getElementById('ob-goal').addEventListener('click', e=>{
   const c = e.target.closest('.choice'); if(!c) return;
   document.querySelectorAll('#ob-goal .choice').forEach(x=>x.classList.remove('sel'));
@@ -1732,7 +1876,7 @@ document.getElementById('ob-goal').addEventListener('click', e=>{
   obGoal = c.dataset.val;
 });
 document.getElementById('ob-next').addEventListener('click', ()=>{
-  if(obIndex < 3){ obIndex++; showObStep(obIndex); return; }
+  if(obIndex < obSteps.length-1){ obIndex++; showObStep(obIndex); return; }
   const name = document.getElementById('ob-name').value.trim() || "Hunter";
   const height = parseFloat(document.getElementById('ob-height').value) || 175;
   const weight = parseFloat(document.getElementById('ob-weight').value) || 70;
@@ -1745,8 +1889,10 @@ document.getElementById('ob-next').addEventListener('click', ()=>{
     name, height, weight, age,
     equipment: Array.from(obEquip.size?obEquip:['bodyweight']),
     goal: obGoal || 'balanced',
-    baseline: {pushups, squats, cardio}
+    baseline: {pushups, squats, cardio},
+    health: { injuries: Array.from(obHealth), lowImpact: obLowImpact }
   };
+  state.healthAsked = true;
   state.stats.STR = clamp(8 + Math.round(pushups/3), 8, 25);
   state.stats.VIT = clamp(8 + Math.round(squats/4), 8, 25);
   state.stats.AGI = cardio==='high'?20:cardio==='mid'?15:cardio==='low'?12:9;
@@ -1820,6 +1966,218 @@ function adaptiveTarget(base, level, intensityMult, cap){
   const growth = 1 + Math.min(level-1, 35) * 0.028;
   return Math.min(Math.round(base * growth * intensityMult), cap);
 }
+/* ======================= HEALTH & INJURY ENGINE ======================= */
+// Every exercise in the app is a plain string ("Squats 4x20"), so instead of re-tagging
+// hundreds of entries, each injury area has a pattern describing the movements that load
+// it. Anything matching is filtered out of the Training Split, Target-Muscle workouts and
+// swapped in the Daily Quest. `except` lets a gentler variant through (e.g. Wall Push-ups
+// for sore shoulders, Forearm Plank for sore wrists).
+const INJURY_AREAS = [
+  {val:'knees', label:'Knees'}, {val:'lowerback', label:'Lower Back'},
+  {val:'shoulders', label:'Shoulders'}, {val:'wrists', label:'Wrists'},
+  {val:'elbows', label:'Elbows'}, {val:'neck', label:'Neck'},
+  {val:'hips', label:'Hips'}, {val:'ankles', label:'Ankles / Feet'},
+  {val:'cardio', label:'Heart / Breathing'}
+];
+const INJURY_RULES = {
+  knees:    { avoid:/squat|lunge|jump|burpee|star jumps|high knees|step-up|wall sit|bulgarian|leg press|thruster|clean and press|plank jacks|nordic|bear crawl|climber/i },
+  lowerback:{ avoid:/deadlift|good morning|\brows?\b|renegade|swing|clean and press|back squat|superman|russian twist|burpee|leg raises?|hanging|jump squat|bulgarian|sit-up|crunch/i,
+              except:/doorway|seated|cable|supported|straight|side-lying/i },
+  shoulders:{ avoid:/push-up|pike|overhead press|arnold|lateral raise|front raise|\bdips?\b|handstand|bench|incline dumbbell|chest press|flyes|thruster|clean and press|shoulder taps|burpee|renegade|pull-up|climber|bear crawl|plank jacks|skull|shadow box/i,
+              except:/wall push/i },
+  wrists:   { avoid:/push-up|plank|pike|diamond|shoulder taps|burpee|climber|bear crawl|handstand|\bdips?\b|renegade|donkey|hydrant|bench|curl|clean and press|thruster|overhead press|skull|bird dog|nordic/i,
+              except:/forearm plank|leg curl|wall push/i },
+  elbows:   { avoid:/diamond|skull|\bdips?\b|curl|pushdown|pull-up|hammer|clean and press|chin/i, except:/leg curl/i },
+  neck:     { avoid:/shrug|superman|crunch|handstand|overhead press|sit-up|prone y/i },
+  hips:     { avoid:/lunge|bulgarian|sumo|hydrant|leg raises?|hanging|step-up|jump|burpee|wall sit/i, except:/straight|side-lying/i },
+  ankles:   { avoid:/jump|star jumps|high knees|burpee|calf raise|lunge|step-up|bulgarian|plank jacks|running|sprint/i },
+  cardio:   { avoid:/burpee|climber|jump|star jumps|high knees|plank jacks|thruster|swing|bear crawl|clean and press|sprint/i }
+};
+// Used by "Low-impact mode" (auto-suggested at 50+ or BMI 32+, or switched on by the user).
+const LOW_IMPACT_RULE = /jump|burpee|star jumps|high knees|plank jacks|sprint|skater|bounding/i;
+
+// Gentle, joint-friendly moves mixed into the pool whenever an injury or low-impact mode is
+// active, so filtering never leaves a day with too few exercises to show.
+const SAFE_EXTRAS = {
+  upper:["Wall Push-ups 3x15","Wall Angels 3x12","Isometric Chest Squeeze 3x20s","Bird Dog 3x10/side","Forearm Plank 3x30s","Scapular Wall Slides 3x12"],
+  lower:["Glute Bridges 3x15","Clamshells 3x15/side","Side-Lying Leg Lifts 3x12/side","Straight Leg Raises 3x12/side","Hamstring Towel Slides 3x10","Standing Hip Abduction 3x12/side","Chair Sit-to-Stands 3x10"],
+  full:["Brisk Walk 25min","Easy Cycling 20min","Standing Marches 3x1min","Step Touches 3x1min","Dead Bug 3x10/side","Water Walking or Swimming 20min"],
+  light:[]
+};
+const SAFE_MUSCLE_EXTRAS = {
+  chest:["Isometric Chest Squeeze 3x20s","Wall Push-ups 3x15"],
+  back:["Bird Dog 3x10/side","Wall Angels 3x12","Seated Cable Row 3x12"],
+  shoulders:["Wall Angels 3x12","Scapular Wall Slides 3x12"],
+  traps:["Wall Angels 3x12"],
+  arms:["Isometric Towel Pull 3x20s","Triceps Wall Press 3x20s"],
+  abs:["Dead Bug 3x10/side","Bird Dog 3x10/side","Forearm Plank 3x30s"],
+  quads:["Chair Sit-to-Stands 3x10","Straight Leg Raises 3x12/side"],
+  hamstrings:["Hamstring Towel Slides 3x10","Glute Bridges 3x15"],
+  calves:["Seated Calf Raises 3x15"],
+  glutes:["Clamshells 3x15/side","Side-Lying Leg Lifts 3x12/side","Glute Bridges 3x15"]
+};
+
+function getHealth(){
+  const h = (state.profile && state.profile.health) || {};
+  return { injuries: Array.isArray(h.injuries) ? h.injuries : [], lowImpact: typeof h.lowImpact === 'boolean' ? h.lowImpact : null };
+}
+function profileBMI(){
+  const m = (state.profile.height||0)/100;
+  return m > 0 ? (state.profile.weight||0)/(m*m) : 0;
+}
+function lowImpactAutoReason(){
+  if((state.profile.age||0) >= 50) return 'age 50+';
+  if(profileBMI() >= 32) return 'BMI 32+';
+  return null;
+}
+// lowImpact === null means "never touched" -> follow the automatic suggestion.
+function isLowImpact(){
+  const h = getHealth();
+  return h.lowImpact === null ? !!lowImpactAutoReason() : h.lowImpact;
+}
+function healthActive(){ return getHealth().injuries.length > 0 || isLowImpact(); }
+
+function isExerciseSafe(name){
+  for(const key of getHealth().injuries){
+    const r = INJURY_RULES[key];
+    if(r && r.avoid.test(name) && !(r.except && r.except.test(name))) return false;
+  }
+  if(isLowImpact() && LOW_IMPACT_RULE.test(name)) return false;
+  return true;
+}
+// Drop one set from anything with 3+ sets while an injury / low-impact mode is active —
+// same moves, a little less load, never below 2 sets.
+function easeVolume(text){
+  if(!healthActive()) return text;
+  return text.replace(/(\d+)x(\d+)/, (m, sets, reps) => {
+    const s = parseInt(sets,10);
+    return (s > 2 ? s-1 : s) + 'x' + reps;
+  });
+}
+function healthFilterPool(pool, extras){
+  let list = pool.slice();
+  if(healthActive() && extras) list = list.concat(extras);
+  list = list.filter(isExerciseSafe).map(easeVolume);
+  return Array.from(new Set(list));
+}
+
+// Daily Quest: keep the item's id/name (boss + auto-log matching depends on them) and add a
+// display `label` plus a gentler target where a movement loads an injured area.
+function adaptQuestForHealth(items){
+  const inj = new Set(getHealth().injuries);
+  const low = isLowImpact();
+  const scale = (t, f, min) => Math.max(min, Math.round(t*f));
+  items.forEach(it=>{
+    if(it.id === 'pushups'){
+      if(inj.has('shoulders') || inj.has('elbows')){ it.label = 'Wall Push-ups'; it.target = scale(it.target, 0.8, 8); }
+      else if(inj.has('wrists')){ it.label = 'Push-ups on Fists / Handles'; it.target = scale(it.target, 0.9, 6); }
+    } else if(it.id === 'squats'){
+      if(inj.has('knees') || inj.has('hips') || inj.has('ankles')){ it.label = 'Chair Sit-to-Stands'; it.target = scale(it.target, 0.8, 8); }
+    } else if(it.id === 'situps'){
+      if(inj.has('lowerback') || inj.has('neck') || inj.has('hips')){ it.label = 'Dead Bugs (per side)'; it.target = scale(it.target, 0.5, 6); }
+    } else if(it.id === 'run'){
+      if(inj.has('knees') || inj.has('ankles') || inj.has('hips') || inj.has('cardio') || low){
+        it.label = 'Brisk Walk';
+        if(inj.has('cardio')) it.target = Math.max(1, Math.round(it.target*0.8*2)/2);
+      }
+    }
+  });
+  return items;
+}
+
+function healthSummaryText(){
+  const h = getHealth();
+  const parts = [];
+  if(h.injuries.length) parts.push(h.injuries.map(k=>INJURY_AREAS.find(a=>a.val===k).label).join(', '));
+  if(isLowImpact()) parts.push('low-impact' + (h.lowImpact===null ? ' (auto: '+lowImpactAutoReason()+')' : ''));
+  return parts.join(' · ');
+}
+function renderHealthNote(){
+  const el = document.getElementById('split-health-note');
+  if(!el) return;
+  const txt = healthSummaryText();
+  el.innerHTML = txt
+    ? `<span style="color:var(--good);">🩹 Adapted for:</span> ${txt} <span style="color:var(--ink-faint);">· volume eased</span> <a id="health-edit-link" style="color:var(--blue); cursor:pointer; text-decoration:underline; text-decoration-style:dotted;">Edit</a>`
+    : `🩹 Injury or limitation? <a id="health-edit-link" style="color:var(--blue); cursor:pointer; text-decoration:underline; text-decoration-style:dotted;">Personalize your workouts</a>`;
+  document.getElementById('health-edit-link').addEventListener('click', showHealthModal);
+}
+
+// People who set up the app before the injury question existed (or who sign in with an
+// older cloud save) get asked exactly once, as soon as the app is actually showing.
+var healthAskTimer = null;
+function maybeAskHealth(){
+  if(!state.onboarded || state.healthAsked || healthAskTimer) return;
+  var tries = 0;
+  healthAskTimer = setInterval(function(){
+    if(state.healthAsked || ++tries > 60){ clearInterval(healthAskTimer); healthAskTimer = null; return; }
+    function hidden(id){ var e = document.getElementById(id); return !e || getComputedStyle(e).display === 'none'; }
+    if(hidden('onboarding') && hidden('awaken') && hidden('splash-screen') && !document.getElementById('penalty-zone') && !document.querySelector('.modal-bg')){
+      clearInterval(healthAskTimer); healthAskTimer = null;
+      showHealthModal(true);
+    }
+  }, 800);
+}
+
+function showHealthModal(firstTime){
+  firstTime = firstTime === true; // click handlers pass an Event, so only a literal true counts
+  const h = getHealth();
+  const selected = new Set(h.injuries);
+  const autoReason = lowImpactAutoReason();
+  let lowImpactChoice = h.lowImpact; // null = auto
+  const bg = document.createElement('div');
+  bg.className = 'modal-bg';
+  bg.innerHTML = `
+    <div class="sys-panel" style="max-width:360px; width:100%; max-height:90vh; overflow-y:auto;">
+      <div class="tick-bl"></div><div class="tick-br"></div>
+      <div class="sys-label">${firstTime ? 'Quick Check — Any Injuries?' : 'Health & Injuries'}</div>
+      <p style="font-size:12px; color:var(--ink-dim); margin-bottom:14px; line-height:1.5;">
+        ${firstTime ? 'New: the System can now work around injuries. ' : ''}Tap anything that's sore, injured or limited. Your Training Split, Target Muscles and Daily Quest will avoid moves that load it and swap in gentler ones.
+      </p>
+      <div class="choice-grid" id="health-grid">
+        ${INJURY_AREAS.map(a=>`<div class="choice ${selected.has(a.val)?'sel':''}" data-val="${a.val}">${a.label}</div>`).join('')}
+      </div>
+      <div style="margin-top:14px;">
+        <div class="choice ${isLowImpact()?'sel':''}" id="health-lowimpact" style="text-align:center;">Low-impact only (no jumping)</div>
+        <div style="font-size:11px; color:var(--ink-faint); margin-top:6px; line-height:1.4;">${autoReason && h.lowImpact===null ? 'Switched on automatically ('+autoReason+'). Tap to turn off.' : autoReason ? 'Recommended for you ('+autoReason+').' : 'Good for joint pain, recovery, or getting back into training.'}</div>
+      </div>
+      <p style="font-size:11px; color:var(--ink-faint); margin-top:14px; line-height:1.5;">
+        Stop any move that causes sharp or worsening pain. This is general guidance, not medical advice — for a diagnosed injury, check with a doctor or physio.
+      </p>
+      <button class="btn primary full" id="health-save" style="margin-top:12px;">Save</button>
+      <button class="btn full" id="health-cancel" style="margin-top:8px;">${firstTime ? 'No injuries / Skip' : 'Cancel'}</button>
+    </div>`;
+  document.body.appendChild(bg);
+
+  document.getElementById('health-grid').addEventListener('click', e=>{
+    const c = e.target.closest('.choice'); if(!c) return;
+    c.classList.toggle('sel');
+    const v = c.dataset.val;
+    selected.has(v) ? selected.delete(v) : selected.add(v);
+  });
+  const liBtn = document.getElementById('health-lowimpact');
+  liBtn.addEventListener('click', ()=>{
+    liBtn.classList.toggle('sel');
+    lowImpactChoice = liBtn.classList.contains('sel');
+  });
+  document.getElementById('health-cancel').addEventListener('click', ()=>{
+    if(!state.healthAsked){ state.healthAsked = true; save(); }
+    bg.remove();
+  });
+  document.getElementById('health-save').addEventListener('click', ()=>{
+    state.profile.health = { injuries: Array.from(selected), lowImpact: lowImpactChoice };
+    state.healthAsked = true;
+    // Rebuild today's quest only if nothing in it has been touched yet — otherwise the
+    // checked-off items would reset. In that case the swap simply starts tomorrow.
+    const q = state.quest;
+    const untouched = q.date === todayStr() && !q.claimed && !q.items.some(i=>i.done);
+    if(untouched) generateDailyQuest(true);
+    save();
+    bg.remove();
+    renderAll();
+    toast(`<b>HEALTH PROFILE UPDATED</b><br>${healthSummaryText() || 'No limitations set'}${(!untouched && q.date===todayStr() && q.items.length) ? '<br>Daily Quest adapts from tomorrow' : ''}`);
+  });
+}
+
 function generateDailyQuest(force){
   const today = todayStr();
   if(!force && state.quest.date === today) return;
@@ -1882,6 +2240,7 @@ function generateDailyQuest(force){
     items.push({id:'study', name:'Study Session', target: adaptiveTarget(30, lvl, 1, 45), unit:'min', xp:45, gold:18, done:false});
   }
 
+  adaptQuestForHealth(items);
   state.quest = { date: today, items, claimed:false, isRestDay:false, isLightDay: dayType==='light', dayType };
   save();
 }
@@ -1921,6 +2280,9 @@ function renderQuests(){
   `;
   area.innerHTML = '';
   area.appendChild(card);
+  if(state.quest.items.some(q=>q.label)){
+    card.querySelector('.quest-subnote').insertAdjacentText('beforeend', ' 🩹 Some moves are swapped for your injuries.');
+  }
 
   const list = document.getElementById('quest-list');
   state.quest.items.forEach((q, idx)=>{
@@ -1930,7 +2292,7 @@ function renderQuests(){
       <div class="q-check ${q.done?'done':''}" data-idx="${idx}">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><path d="M5 13l4 4L19 7"/></svg>
       </div>
-      <div class="q-name ${q.done?'done':''}">${q.name}</div>
+      <div class="q-name ${q.done?'done':''}">${q.label || q.name}</div>
       <div class="q-target">${q.target} ${q.unit==='km'?'km':q.unit==='min'?'min':'reps'}</div>
       <div class="q-reward">+${q.xp}xp</div>
     `;
@@ -2093,6 +2455,7 @@ function addGoldCapped(amount){
 function xpNeededForLevel(level){ return 200 + (level-1)*40; }
 
 function addXP(amount){
+  trackWeekXp(amount);
   state.xp += amount;
   let xpNeeded = xpNeededForLevel(state.level);
   let leveledUp = false;
@@ -2799,7 +3162,8 @@ function generateTargetedExercises(groups){
   const perGroup = groups.length === 1 ? 4 : groups.length === 2 ? 3 : 2;
   const exercises = [];
   groups.forEach(g=>{
-    pickRandomExercises(pool[g], perGroup).forEach(ex=> exercises.push({group:g, text:ex}));
+    const safe = healthFilterPool(pool[g], SAFE_MUSCLE_EXTRAS[g]);
+    pickRandomExercises(safe, perGroup).forEach(ex=> exercises.push({group:g, text:ex}));
   });
   return exercises;
 }
@@ -2814,7 +3178,7 @@ function showTargetedWorkoutModal(groups){
       <div class="tick-bl"></div><div class="tick-br"></div>
       <div class="sys-label">${groups.map(g=>MUSCLE_GROUP_LABELS[g]).join(' + ')}</div>
       <div id="targeted-exercise-list">
-        ${currentTargetedExercises.map(e=>`<div style="font-size:13px; padding:7px 0; border-bottom:1px solid var(--line); color:var(--ink);">${e.text}</div>`).join('')}
+        ${currentTargetedExercises.length ? currentTargetedExercises.map(e=>`<div style="font-size:13px; padding:7px 0; border-bottom:1px solid var(--line); color:var(--ink);">${e.text}</div>`).join('') : '<div style="font-size:13px; color:var(--ink-dim); padding:8px 0;">No safe exercises for these muscles with your current limitations — try other groups.</div>'}
       </div>
       <button class="btn full" id="targeted-regen-btn" style="margin-top:14px;">Regenerate</button>
       <button class="btn primary full" id="targeted-log-btn" style="margin-top:8px;" ${alreadyLogged?'disabled':''}>${alreadyLogged ? 'Already Logged Today' : 'Log This Workout'}</button>
@@ -2825,7 +3189,7 @@ function showTargetedWorkoutModal(groups){
   document.getElementById('targeted-close-btn').addEventListener('click', ()=> bg.remove());
   document.getElementById('targeted-regen-btn').addEventListener('click', ()=>{
     currentTargetedExercises = generateTargetedExercises(groups);
-    document.getElementById('targeted-exercise-list').innerHTML =
+    document.getElementById('targeted-exercise-list').innerHTML = !currentTargetedExercises.length ? '<div style="font-size:13px; color:var(--ink-dim); padding:8px 0;">No safe exercises for these muscles with your current limitations — try other groups.</div>' :
       currentTargetedExercises.map(e=>`<div style="font-size:13px; padding:7px 0; border-bottom:1px solid var(--line); color:var(--ink);">${e.text}</div>`).join('');
   });
   document.getElementById('targeted-log-btn').addEventListener('click', ()=>{
@@ -2865,6 +3229,7 @@ function formatTrainingDays(days){
 }
 
 function renderSplit(){
+  renderHealthNote();
   const now = new Date();
   const hasWeights = state.profile.equipment.some(e=>['dumbbells','barbell','fullgym'].includes(e));
   const pool = hasWeights ? SPLITS.weighted : SPLITS.bodyweight;
@@ -2894,7 +3259,8 @@ function renderSplit(){
   regenBtn.style.display = 'block';
   const dayType = isLightDay(now) ? 'light' : ['upper','lower','full','upper'][now.getDay()%4];
   currentSplitDayType = dayType;
-  const fullPool = pool[dayType];
+  let fullPool = healthFilterPool(pool[dayType], SAFE_EXTRAS[dayType]);
+  if(!fullPool.length) fullPool = ["Light Walk 20min","Stretching Routine 15min"];
   const exercises = pickRandomExercises(fullPool, dayType==='light' ? 3 : SPLIT_DISPLAY_COUNT);
   // Internal keys (upper/lower/full/light) are unchanged — only the display labels are
   // updated, to match the more purposeful Push/Leg naming already used by the Daily Quest.
@@ -4201,6 +4567,7 @@ function renderProfile(){
   document.getElementById('prof-height').textContent = state.profile.height + ' cm';
   document.getElementById('prof-weight').textContent = state.profile.weight + ' kg';
   document.getElementById('prof-equip').textContent = state.profile.equipment.join(', ') || 'Bodyweight';
+  document.getElementById('prof-health').textContent = healthSummaryText() || 'None';
   document.getElementById('prof-freq').textContent = formatTrainingDays(state.profile.trainingDaysOfWeek && state.profile.trainingDaysOfWeek.length ? state.profile.trainingDaysOfWeek : [1,2,4,5]);
   document.getElementById('prof-rank').textContent = state.rank + ' — ' + RANK_TITLES[state.rank];
   document.getElementById('prof-level').textContent = 'LV ' + state.level;
@@ -4238,6 +4605,7 @@ const EQUIPMENT_OPTIONS = [
   {val:'pullupbar', label:'Pull-up Bar'}
 ];
 document.getElementById('prof-equip').addEventListener('click', showEquipmentModal);
+document.getElementById('prof-health').addEventListener('click', showHealthModal);
 function showEquipmentModal(){
   const current = new Set(state.profile.equipment);
   const bg = document.createElement('div');
@@ -4402,6 +4770,7 @@ function renderHud(){
 /* ======================= TAB NAV ======================= */
 document.querySelectorAll('.tab').forEach(tab=>{
   tab.addEventListener('click', ()=>{
+    document.getElementById('lb-open-btn').classList.remove('on');
     document.querySelectorAll('.tab').forEach(t=>t.classList.remove('active'));
     document.querySelectorAll('.view').forEach(v=>v.classList.remove('active'));
     tab.classList.add('active');
@@ -4550,6 +4919,170 @@ function whenCloudSyncReady(cb){
   else window.addEventListener('cloudsync-ready', cb, {once:true});
 }
 
+/* ======================= GLOBAL LEADERBOARD ======================= */
+// Opt-in and separate from the private `users/{uid}` save: only the small public entry
+// below is ever written to the leaderboard collections. Weekly boards live in one
+// subcollection per week, so each query is a single-field orderBy (no composite index).
+function lbWeekId(offsetWeeks){
+  const [y,m,d] = todayStr().split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m-1, d));
+  const dow = dt.getUTCDay();
+  dt.setUTCDate(dt.getUTCDate() + (dow===0 ? -6 : 1-dow) + 7*(offsetWeeks||0));
+  return dt.toISOString().slice(0,10); // the Monday of that week
+}
+function lifetimeXp(){
+  const L = Math.max(1, state.level);
+  return Math.max(0, 200*(L-1) + 20*(L-1)*(L-2) + Math.round(state.xp||0));
+}
+function currentWeekXp(){ return state.weekXpId === lbWeekId() ? Math.max(0, Math.round(state.weekXp||0)) : 0; }
+// Called from addXP so every XP source (quests, focus, bosses…) counts toward the week.
+function trackWeekXp(amount){
+  const w = lbWeekId();
+  if(state.weekXpId !== w){ state.weekXpId = w; state.weekXp = 0; }
+  state.weekXp += amount;
+}
+function buildLbEntry(){
+  const name = String(state.profile.name || 'Hunter').trim().slice(0,20) || 'Hunter';
+  return {
+    name, rank: state.rank, level: Math.round(state.level),
+    lifetimeXp: lifetimeXp(), weekXp: currentWeekXp(),
+    streak: Math.max(0, state.streak||0), longestStreak: Math.max(0, state.longestStreak||0),
+    bosses: (state.defeatedBosses||[]).length
+  };
+}
+var lbPushTimer = null, lbLastSig = null; // var (not let): save() can run before this line at startup
+function lbUser(){ return (window.CloudSync && CloudSync.getUser()) || null; }
+function scheduleLeaderboardPush(){
+  if(!state.lbOptIn || !lbUser()) return;
+  clearTimeout(lbPushTimer);
+  lbPushTimer = setTimeout(()=>{ pushLeaderboardNow(false); }, 8000);
+}
+async function pushLeaderboardNow(force){
+  if(!state.lbOptIn || !lbUser()) return;
+  const entry = buildLbEntry();
+  const week = lbWeekId();
+  const sig = week + JSON.stringify(entry);
+  if(!force && sig === lbLastSig) return;
+  await CloudSync.publishLeaderboard(entry, week);
+  lbLastSig = sig;
+}
+
+let lbKind = 'weekly';
+const lbCache = {};
+const LB_KIND_META = {
+  weekly:{ field:'weekXp', fmt:v=>v.toLocaleString()+' XP' },
+  alltime:{ field:'lifetimeXp', fmt:v=>v.toLocaleString()+' XP' },
+  streak:{ field:'longestStreak', fmt:v=>v+(v===1?' day':' days') }
+};
+const $lb = id => document.getElementById(id);
+
+function renderSocialView(force){
+  const user = lbUser();
+  $lb('lb-gate').style.display = !user ? 'block' : 'none';
+  $lb('lb-optin').style.display = (user && !state.lbOptIn) ? 'block' : 'none';
+  $lb('lb-board').style.display = (user && state.lbOptIn) ? 'block' : 'none';
+  $lb('lb-refresh').style.display = (user && state.lbOptIn) ? 'inline' : 'none';
+  $lb('lb-optin-name').textContent = String(state.profile.name||'Hunter').slice(0,20);
+  if(user && state.lbOptIn) loadLeaderboard(force);
+}
+async function loadLeaderboard(force){
+  const kind = lbKind, week = lbWeekId();
+  const key = kind + ':' + week;
+  const cached = lbCache[key];
+  if(!force && cached && Date.now() - cached.t < 60000){ drawLeaderboard(cached.rows); return; }
+  $lb('lb-list').innerHTML = '<div style="font-size:12.5px; color:var(--ink-faint); text-align:center; padding:14px 0;">Loading rankings…</div>';
+  try{
+    await pushLeaderboardNow(!!force); // make sure your own entry is current before reading
+    const rows = await CloudSync.fetchLeaderboard(kind, week);
+    lbCache[key] = { t:Date.now(), rows };
+    if(kind !== lbKind) return; // user switched tabs while this was loading
+    drawLeaderboard(rows);
+  }catch(err){
+    console.error('Leaderboard load failed', err);
+    const denied = err && (err.code === 'permission-denied' || /permission/i.test(err.message||''));
+    $lb('lb-list').innerHTML = `<div style="font-size:12.5px; color:var(--ink-dim); text-align:center; padding:14px 0; line-height:1.6;">${
+      denied ? "The rankings aren't switched on yet — the Firestore rules for the leaderboard still need to be published in the Firebase console."
+             : "Couldn't load rankings. Check your connection and tap Refresh."}</div>`;
+  }
+}
+function drawLeaderboard(rows){
+  const meta = LB_KIND_META[lbKind];
+  const me = lbUser();
+  let list = (rows||[]).filter(r => Number(r[meta.field]) > 0);
+  const el = $lb('lb-list');
+  if(!list.length){
+    el.innerHTML = '<div style="font-size:12.5px; color:var(--ink-faint); text-align:center; padding:14px 0;">No hunters ranked yet — earn some XP and be the first.</div>';
+  } else {
+    el.innerHTML = list.map((r,i)=>{
+      const pos = i+1;
+      const isMe = me && r.uid === me.uid;
+      const rk = ['E','D','C','B','A','S'].includes(r.rank) ? r.rank : 'E';
+      return `<div class="lb-row ${isMe?'me':''}">
+        <div class="lb-pos ${pos<=3?'p'+pos:''}">${pos}</div>
+        <div class="lb-badge" style="color:${rankColorVar(rk)};">${rk}</div>
+        <div class="lb-name">${escText(r.name||'Hunter')}${isMe?' (you)':''}<small>LV ${Number(r.level)||1}</small></div>
+        <div class="lb-score">${meta.fmt(Number(r[meta.field])||0)}</div>
+      </div>`;
+    }).join('');
+  }
+  const idx = list.findIndex(r => me && r.uid === me.uid);
+  const mine = buildLbEntry();
+  $lb('lb-me-note').textContent = idx >= 0
+    ? `You are #${idx+1} of the top ${list.length}.`
+    : `You: ${meta.fmt(mine[meta.field])} — not in the top 50 yet.`;
+}
+
+document.querySelectorAll('#lb-tabs .preset-chip').forEach(chip=>{
+  chip.addEventListener('click', ()=>{
+    document.querySelectorAll('#lb-tabs .preset-chip').forEach(c=>c.classList.remove('active'));
+    chip.classList.add('active');
+    lbKind = chip.dataset.kind;
+    loadLeaderboard(false);
+  });
+});
+$lb('lb-refresh').addEventListener('click', ()=> loadLeaderboard(true));
+// The rankings live behind the round podium button in the status bar (not the tab bar,
+// which is already full). Tapping it again, or any tab, leaves the rankings.
+function openSocialView(){
+  if(document.getElementById('view-social').classList.contains('active')){
+    document.querySelector('.tab[data-view="home"]').click();
+    return;
+  }
+  document.querySelectorAll('.tab').forEach(t=>t.classList.remove('active'));
+  document.querySelectorAll('.view').forEach(v=>v.classList.remove('active'));
+  document.getElementById('view-social').classList.add('active');
+  document.getElementById('lb-open-btn').classList.add('on');
+  window.scrollTo(0,0);
+  renderSocialView(false);
+}
+document.getElementById('lb-open-btn').addEventListener('click', openSocialView);
+$lb('lb-goto-profile').addEventListener('click', ()=> document.querySelector('.tab[data-view="profile"]').click());
+$lb('lb-join').addEventListener('click', async ()=>{
+  const btn = $lb('lb-join');
+  btn.disabled = true;
+  state.lbOptIn = true;
+  save();
+  try{
+    await pushLeaderboardNow(true);
+    toast('<b>RANKINGS JOINED</b><br>Your entry is now on the board.');
+  }catch(err){
+    console.error(err);
+    toast('<b>COULDN\'T JOIN</b><br>The leaderboard rules may not be published yet.', 'danger');
+  }
+  btn.disabled = false;
+  renderSocialView(true);
+});
+$lb('lb-leave').addEventListener('click', async ()=>{
+  state.lbOptIn = false;
+  lbLastSig = null;
+  clearTimeout(lbPushTimer);
+  save();
+  try{ await CloudSync.removeFromLeaderboard([lbWeekId(), lbWeekId(-1)]); }catch(err){ console.error(err); }
+  Object.keys(lbCache).forEach(k=> delete lbCache[k]);
+  toast('<b>LEFT RANKINGS</b><br>Your public entry was removed.');
+  renderSocialView();
+});
+
 let cloudPushTimer = null;
 // Debounced so rapid-fire local saves (which happen constantly — every stat tick,
 // every checkbox) collapse into one Firestore write a few seconds after things settle,
@@ -4593,6 +5126,7 @@ function applyCloudState(cloudState){
   save(true); // true = skip re-pushing — this state came FROM the cloud already
   renderAll();
   syncActivityDropdownForRole();
+  maybeAskHealth();
 }
 
 function showSyncConflictModal(localState, cloudState, onKeepLocal, onUseCloud){
@@ -4707,6 +5241,9 @@ function initCloudSync(){
     CloudSync.onAuthChange(user => {
       renderCloudSyncUI(user);
       manageCloudSubscription(user);
+      lbLastSig = null;
+      if(user) scheduleLeaderboardPush();
+      if(document.getElementById('view-social').classList.contains('active')) renderSocialView(true);
     });
   });
 }
@@ -4797,6 +5334,7 @@ function init(){
     document.getElementById('onboarding').style.display = 'none';
     document.getElementById('awaken').style.display = 'none';
     renderAll();
+    maybeAskHealth();
   } else {
     document.getElementById('onboarding').style.display = 'flex';
     showObStep(0);
