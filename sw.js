@@ -1,4 +1,4 @@
-const CACHE_VERSION = 'v46';
+const CACHE_VERSION = 'v50';
 const CACHE_NAME = `the-system-${CACHE_VERSION}`;
 // Deliberately NOT versioned — this cache is meant to persist across every future
 // CACHE_VERSION bump so fonts never need re-downloading after the first load. (Previously
