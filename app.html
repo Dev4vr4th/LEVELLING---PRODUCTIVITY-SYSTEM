@@ -153,6 +153,17 @@ body{
 .lb-name small{ color:var(--ink-faint); font-family:var(--mono); font-size:10px; margin-left:6px; }
 .lb-score{ font-family:var(--mono); font-size:12.5px; color:var(--blue); }
 
+.lb-name small.blk{ display:block; margin:2px 0 0; }
+.fr-mini{ width:28px; height:28px; padding:0; flex:none; background:none; border:1px solid var(--line-bright); color:var(--ink-dim); border-radius:6px; font-size:13px; cursor:pointer; line-height:1; }
+.fr-mini:hover:not(:disabled){ border-color:var(--blue); color:var(--blue); }
+.fr-mini:disabled{ opacity:.45; cursor:default; }
+.fr-mini.ok{ border-color:var(--good); color:var(--good); }
+.fr-sec{ font-family:var(--mono); font-size:10.5px; letter-spacing:.14em; text-transform:uppercase; color:var(--ink-dim); margin:18px 0 8px; }
+.fr-sec:first-child{ margin-top:0; }
+.fr-codebox{ display:flex; align-items:center; gap:10px; }
+.fr-codebox b{ font-family:var(--mono); font-size:20px; letter-spacing:.14em; color:var(--blue); }
+#lb-open-btn.badge::before{ content:''; position:absolute; top:-2px; right:-2px; width:10px; height:10px; border-radius:50%; background:var(--danger); border:2px solid var(--panel-2); z-index:2; }
+
 /* ---------- tabs ---------- */
 .tabbar{
   display:flex; border-top:1px solid var(--line); background:var(--void-2);
@@ -633,6 +644,30 @@ body{
 #lb-open-btn:hover, #lb-open-btn.on{ border-color:var(--blue); color:var(--blue); }
 #lb-open-btn.on{ box-shadow:0 0 8px var(--blue-glow); }
 #lb-open-btn:active{ transform:scale(.94); }
+#lb-wrap{ position:relative; display:flex; }
+.statusbar{ z-index:6; }
+/* one-time "new feature" pointer */
+#lb-open-btn.pulse::after{
+  content:''; position:absolute; inset:-1px; border-radius:50%; border:2px solid var(--blue);
+  animation:lbPulse 1.5s ease-out 6; pointer-events:none;
+}
+@keyframes lbPulse{ 0%{ transform:scale(1); opacity:.9; } 100%{ transform:scale(1.9); opacity:0; } }
+#lb-callout{
+  position:absolute; top:calc(100% + 12px); right:-64px; width:236px; z-index:30;
+  background:var(--panel-2); border:1px solid var(--blue); padding:12px 14px 12px; cursor:pointer;
+  box-shadow:0 8px 28px rgba(0,0,0,.55), 0 0 14px var(--blue-glow);
+  animation:lbCalloutIn .35s cubic-bezier(.22,.9,.34,1) both; transition:opacity .4s ease, transform .4s ease;
+}
+#lb-callout.out{ opacity:0; transform:translateY(-6px); pointer-events:none; }
+#lb-callout::before{
+  content:''; position:absolute; top:-6px; right:75px; width:10px; height:10px;
+  background:var(--panel-2); border-left:1px solid var(--blue); border-top:1px solid var(--blue); transform:rotate(45deg);
+}
+#lb-callout .lc-tag{ font-family:var(--mono); font-size:10px; letter-spacing:.2em; color:var(--blue); margin-bottom:5px; }
+#lb-callout .lc-text{ font-size:12.5px; color:var(--ink); line-height:1.45; padding-right:14px; }
+#lb-callout .lc-x{ position:absolute; top:6px; right:9px; font-size:14px; color:var(--ink-faint); line-height:1; }
+@keyframes lbCalloutIn{ from{ opacity:0; transform:translateY(-8px); } to{ opacity:1; transform:none; } }
+@media (prefers-reduced-motion: reduce){ #lb-open-btn.pulse::after{ animation:none; } #lb-callout{ animation:none; } }
 #tour-help-btn{
   font-family:var(--mono); font-size:11px; letter-spacing:.08em; text-transform:uppercase;
   padding:6px 11px; border:1px solid var(--line-bright); background:var(--panel-2); color:var(--ink);
@@ -836,7 +871,7 @@ body{
   } from "https://www.gstatic.com/firebasejs/12.17.1/firebase-auth.js";
   import {
     getFirestore, doc, getDoc, setDoc, onSnapshot, serverTimestamp,
-    collection, query, orderBy, limit, getDocs, deleteDoc
+    collection, query, orderBy, limit, getDocs, deleteDoc, runTransaction, where, updateDoc
   } from "https://www.gstatic.com/firebasejs/12.17.1/firebase-firestore.js";
 
   const firebaseConfig = {
@@ -891,14 +926,24 @@ body{
       return snap.exists() ? snap.data() : null;
     },
 
-    saveCloudState: async (stateObj) => {
+    // Revision-checked save: writes only if the cloud hasn't moved past `baseRev` (the revision
+    // this device last synced to). Returns {ok:true, rev} or {ok:false, cloudRev}.
+    saveCloudState: async (stateObj, baseRev) => {
       const user = fbAuth.currentUser;
       if(!user) throw new Error('Not signed in');
-      await setDoc(doc(fbDb, 'users', user.uid), {
-        state: stateObj,
-        updatedAt: serverTimestamp(),
-        deviceId: DEVICE_ID,
-        email: user.email
+      const ref = doc(fbDb, 'users', user.uid);
+      return runTransaction(fbDb, async (tx) => {
+        const snap = await tx.get(ref);
+        const cur = snap.exists() ? (snap.data().rev || 0) : 0;
+        if(cur > baseRev) return { ok:false, cloudRev:cur };
+        tx.set(ref, {
+          state: stateObj,
+          rev: cur + 1,
+          updatedAt: serverTimestamp(),
+          deviceId: DEVICE_ID,
+          email: user.email
+        });
+        return { ok:true, rev:cur+1 };
       });
     },
 
@@ -925,6 +970,117 @@ body{
       if(!user) return;
       await deleteDoc(doc(fbDb, 'leaderboard_alltime', user.uid));
       for(const w of weekIds){ await deleteDoc(doc(fbDb, 'leaderboard_weekly', w, 'entries', user.uid)); }
+    },
+
+    // ---- Friends (public hunter profile visible ONLY to accepted friends; see firestore.rules) ----
+    claimHunterCode: async (code, name) => {
+      const user = fbAuth.currentUser; if(!user) throw new Error('Not signed in');
+      await setDoc(doc(fbDb, 'hunter_codes', code), { uid: user.uid, name: name, createdAt: serverTimestamp() });
+    },
+    publishHunter: async (entry) => {
+      const user = fbAuth.currentUser; if(!user) throw new Error('Not signed in');
+      await setDoc(doc(fbDb, 'hunters', user.uid), Object.assign({}, entry, { uid: user.uid, updatedAt: serverTimestamp() }));
+    },
+    releaseHunter: async (code) => {
+      const user = fbAuth.currentUser; if(!user) return;
+      await deleteDoc(doc(fbDb, 'hunters', user.uid));
+      if(code) await deleteDoc(doc(fbDb, 'hunter_codes', code));
+    },
+    lookupCode: async (code) => {
+      const snap = await getDoc(doc(fbDb, 'hunter_codes', code));
+      return snap.exists() ? snap.data() : null;
+    },
+    getFriendship: async (otherUid) => {
+      const me = fbAuth.currentUser.uid;
+      const id = me < otherUid ? me + '_' + otherUid : otherUid + '_' + me;
+      const snap = await getDoc(doc(fbDb, 'friendships', id));
+      return snap.exists() ? Object.assign({ id: snap.id }, snap.data()) : null;
+    },
+    sendFriendRequest: async (other, myName) => {
+      const me = fbAuth.currentUser.uid;
+      const users = me < other.uid ? [me, other.uid] : [other.uid, me];
+      const names = {}; names[me] = myName; names[other.uid] = other.name;
+      await setDoc(doc(fbDb, 'friendships', users[0] + '_' + users[1]), {
+        users: users, requester: me, requesterName: myName, names: names,
+        status: 'pending', createdAt: serverTimestamp()
+      });
+    },
+    respondFriendship: async (pairId, action) => {
+      if(action === 'accept') await updateDoc(doc(fbDb, 'friendships', pairId), { status: 'accepted' });
+      else await deleteDoc(doc(fbDb, 'friendships', pairId));
+    },
+    listFriendships: async () => {
+      const me = fbAuth.currentUser.uid;
+      const snap = await getDocs(query(collection(fbDb, 'friendships'), where('users', 'array-contains', me)));
+      return snap.docs.map(d => Object.assign({ id: d.id }, d.data()));
+    },
+    getHunter: async (uid) => {
+      try{
+        const snap = await getDoc(doc(fbDb, 'hunters', uid));
+        return snap.exists() ? snap.data() : null;
+      }catch(e){ if(e && e.code === 'permission-denied') return null; throw e; }
+    },
+    sendNudge: async (toUid, fromName, msg, gid) => {
+      const me = fbAuth.currentUser.uid;
+      const data = { from: me, fromName: fromName, msg: msg, sentAt: serverTimestamp() };
+      if(gid) data.gid = gid; // guildmates can nudge each other without being friends
+      await setDoc(doc(fbDb, 'nudges', toUid, 'inbox', me), data);
+    },
+    listNudges: async () => {
+      const me = fbAuth.currentUser.uid;
+      const snap = await getDocs(collection(fbDb, 'nudges', me, 'inbox'));
+      return snap.docs.map(d => { const x = d.data(); return { from: x.from, fromName: x.fromName, msg: x.msg, sentAtMs: x.sentAt && x.sentAt.toMillis ? x.sentAt.toMillis() : 0 }; });
+    },
+
+    // ---- Guilds (members-only; see firestore.rules) ----
+    newGuildId: () => doc(collection(fbDb, 'guilds')).id,
+    claimGuildCode: async (code, info) => {
+      const user = fbAuth.currentUser; if(!user) throw new Error('Not signed in');
+      await setDoc(doc(fbDb, 'guild_codes', code), { gid: info.gid, name: info.name, leader: user.uid, createdAt: serverTimestamp() });
+    },
+    releaseGuildCode: async (code) => { await deleteDoc(doc(fbDb, 'guild_codes', code)); },
+    createGuildDoc: async (gid, info) => {
+      const user = fbAuth.currentUser; if(!user) throw new Error('Not signed in');
+      await setDoc(doc(fbDb, 'guilds', gid), { name: info.name, leader: user.uid, inviteCode: info.inviteCode, weeklyGoal: info.weeklyGoal, createdAt: serverTimestamp() });
+    },
+    createGuildMember: async (gid, stats, role, joinCode) => {
+      const user = fbAuth.currentUser; if(!user) throw new Error('Not signed in');
+      await setDoc(doc(fbDb, 'guilds', gid, 'members', user.uid), Object.assign({}, stats, {
+        uid: user.uid, role: role, joinCode: joinCode, joinedAt: serverTimestamp(), updatedAt: serverTimestamp()
+      }));
+    },
+    lookupGuildCode: async (code) => {
+      const snap = await getDoc(doc(fbDb, 'guild_codes', code));
+      return snap.exists() ? snap.data() : null;
+    },
+    // null when the guild is gone OR you're no longer a member (the rules can't tell those apart).
+    getGuild: async (gid) => {
+      try{
+        const snap = await getDoc(doc(fbDb, 'guilds', gid));
+        return snap.exists() ? snap.data() : null;
+      }catch(e){ if(e && e.code === 'permission-denied') return null; throw e; }
+    },
+    listGuildMembers: async (gid) => {
+      const snap = await getDocs(collection(fbDb, 'guilds', gid, 'members'));
+      return snap.docs.map(d => d.data());
+    },
+    updateGuildMember: async (gid, stats) => {
+      const user = fbAuth.currentUser; if(!user) return;
+      await updateDoc(doc(fbDb, 'guilds', gid, 'members', user.uid), Object.assign({}, stats, { updatedAt: serverTimestamp() }));
+    },
+    leaveGuild: async (gid) => {
+      const user = fbAuth.currentUser; if(!user) return;
+      await deleteDoc(doc(fbDb, 'guilds', gid, 'members', user.uid));
+    },
+    kickGuildMember: async (gid, uid) => { await deleteDoc(doc(fbDb, 'guilds', gid, 'members', uid)); },
+    setGuildGoal: async (gid, goal) => { await updateDoc(doc(fbDb, 'guilds', gid), { weeklyGoal: goal }); },
+    // Leader only. Order matters: the rules need the guild doc to still exist while members are removed.
+    disbandGuild: async (gid, code, otherUids) => {
+      const user = fbAuth.currentUser; if(!user) return;
+      for(const uid of otherUids){ await deleteDoc(doc(fbDb, 'guilds', gid, 'members', uid)); }
+      await deleteDoc(doc(fbDb, 'guild_codes', code));
+      await deleteDoc(doc(fbDb, 'guilds', gid));
+      await deleteDoc(doc(fbDb, 'guilds', gid, 'members', user.uid));
     },
 
     // Live updates: fires callback(data) whenever another device writes a change to this
@@ -978,7 +1134,7 @@ body{
   <div class="statusbar">
     <div class="sb-top">
       <div class="sb-title">THE SYSTEM // <b id="hud-name">HUNTER</b></div>
-      <div class="sb-right"><button type="button" id="lb-open-btn" aria-label="Open global rankings" title="Rankings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="M12 1.8l1.05 2.1 2.3.33-1.67 1.62.4 2.3L12 7l-2.08 1.15.4-2.3L8.65 4.23l2.3-.33z"/><rect x="9.2" y="10" width="5.6" height="11"/><rect x="3" y="14" width="5.6" height="7"/><rect x="15.4" y="16.5" width="5.6" height="4.5"/></svg></button><button type="button" id="tour-help-btn" aria-label="Open the guided tour">? Guide</button><div class="sb-gold">◆ <span id="hud-gold">0</span></div></div>
+      <div class="sb-right"><span id="lb-wrap"><button type="button" id="lb-open-btn" aria-label="Open global rankings" title="Rankings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="M12 1.8l1.05 2.1 2.3.33-1.67 1.62.4 2.3L12 7l-2.08 1.15.4-2.3L8.65 4.23l2.3-.33z"/><rect x="9.2" y="10" width="5.6" height="11"/><rect x="3" y="14" width="5.6" height="7"/><rect x="15.4" y="16.5" width="5.6" height="4.5"/></svg></button></span><button type="button" id="tour-help-btn" aria-label="Open the guided tour">? Guide</button><div class="sb-gold">◆ <span id="hud-gold">0</span></div></div>
     </div>
     <div class="rankplate" id="rankplate">
       <div class="rank-badge" id="rank-badge">E</div>
@@ -1156,7 +1312,12 @@ body{
 
   <!-- ============ SOCIAL VIEW ============ -->
   <div class="view" id="view-social">
-    <div class="section-title"><span class="t">Hunter Rankings</span><a id="lb-refresh" style="display:none;">↻ Refresh</a></div>
+    <div class="section-title"><span class="t">Social</span><a id="lb-refresh" style="display:none;">↻ Refresh</a></div>
+    <div class="preset-row" id="soc-tabs" style="margin-bottom:12px;">
+      <div class="preset-chip active" data-mode="rank">Rankings</div>
+      <div class="preset-chip" data-mode="friends">Friends</div>
+      <div class="preset-chip" data-mode="guild">Guild</div>
+    </div>
     <div class="sys-panel" id="lb-panel">
       <div class="tick-bl"></div><div class="tick-br"></div>
 
@@ -1186,6 +1347,59 @@ body{
         <div id="lb-me-note" style="font-family:var(--mono); font-size:11px; color:var(--ink-faint); margin-top:10px; line-height:1.5;"></div>
         <button class="btn full" id="lb-leave" style="margin-top:14px;">Leave Rankings</button>
       </div>
+    </div>
+
+    <div class="sys-panel" id="fr-panel" style="display:none;">
+      <div class="tick-bl"></div><div class="tick-br"></div>
+
+      <div id="fr-gate" style="display:none;">
+        <p style="font-size:12.5px; color:var(--ink-dim); line-height:1.6; margin-bottom:12px;">
+          Friends need a free account. Sign in under <b>Profile → Cloud Sync</b>, then come back here.
+        </p>
+        <button class="btn primary full" id="fr-goto-profile">Go to Cloud Sync</button>
+      </div>
+
+      <div id="fr-optin" style="display:none;">
+        <div class="sys-label">Train With Friends</div>
+        <p style="font-size:12.5px; color:var(--ink-dim); line-height:1.6; margin-bottom:12px;">
+          Get a personal <b>hunter code</b>, add friends with theirs, and watch each other's progress. Only <b>accepted friends</b> can see your codename, rank, level, weekly XP, streak and whether you were active today — and they can send you a friendly nudge. Nobody else can see any of it, and you can turn it off anytime.
+        </p>
+        <button class="btn primary full" id="fr-enable">Enable Friends</button>
+      </div>
+
+      <div id="fr-main" style="display:none;"></div>
+    </div>
+
+    <div class="sys-panel" id="gd-panel" style="display:none;">
+      <div class="tick-bl"></div><div class="tick-br"></div>
+
+      <div id="gd-gate" style="display:none;">
+        <p style="font-size:12.5px; color:var(--ink-dim); line-height:1.6; margin-bottom:12px;">
+          Guilds need a free account. Sign in under <b>Profile → Cloud Sync</b>, then come back here.
+        </p>
+        <button class="btn primary full" id="gd-goto-profile">Go to Cloud Sync</button>
+      </div>
+
+      <div id="gd-none" style="display:none;">
+        <div class="sys-label">Join a Guild</div>
+        <p style="font-size:12.5px; color:var(--ink-dim); line-height:1.6; margin-bottom:12px;">
+          Got an invite code from a guild leader? Enter it to join. Guild members can see each other's codename, rank, level, weekly XP, streak and whether they were active today.
+        </p>
+        <div style="display:flex; gap:8px;">
+          <div class="field" style="flex:1; margin:0;"><input id="gd-join-input" placeholder="ABCD-EFGH" maxlength="9" autocapitalize="characters" autocomplete="off" spellcheck="false" style="text-transform:uppercase; letter-spacing:.1em;"></div>
+          <button class="btn primary" id="gd-join-btn">Join</button>
+        </div>
+        <div class="fr-sec" style="margin-top:22px;">Or Found Your Own</div>
+        <p style="font-size:12.5px; color:var(--ink-dim); line-height:1.6; margin-bottom:12px;">
+          Start a guild, share the invite code, and hit a weekly XP goal together for a shared reward.
+        </p>
+        <div style="display:flex; gap:8px;">
+          <div class="field" style="flex:1; margin:0;"><input id="gd-name-input" placeholder="Guild name" maxlength="24" autocomplete="off"></div>
+          <button class="btn primary" id="gd-create-btn">Create</button>
+        </div>
+      </div>
+
+      <div id="gd-main" style="display:none;"></div>
     </div>
   </div>
 
@@ -1645,6 +1859,10 @@ function defaultState(){
     // a block only counts as done TODAY if lastCompletedDate === today.
     scheduleXpEarnedDate:null, scheduleXpEarnedToday:0, // resets daily
     perfectScheduleDayDate:null, // date string — the "Perfect Day" bonus is once/day
+    guildId:null, guildClaimWeek:null, // guilds: which guild this hunter is in, and the last week the guild reward was claimed
+    lastXpLocalDay:null, // date (in this hunter's own local time) of the last XP gain — powers "active today"
+    friendsOn:false, hunterCode:null, lastXpDay:null, // friends feature: opted in, personal code, last day XP was earned
+    seenLbIntro:false, // the one-time "new: global rankings" pointer has been shown
     healthAsked:false, // the one-time "any injuries?" question has been shown
     weekXpId:null, weekXp:0, // XP earned in the current Monday-based week, for the leaderboard
     lbOptIn:false, // opted in to the public global leaderboard
@@ -1910,6 +2128,7 @@ document.getElementById('ob-back').addEventListener('click', ()=>{ if(obIndex>0)
 document.getElementById('awaken-enter').addEventListener('click', ()=>{
   document.getElementById('awaken').style.display='none';
   renderAll();
+  maybeShowLbIntro();
 });
 
 /* ======================= DAILY QUEST GENERATION (health-aware) ======================= */
@@ -2521,6 +2740,7 @@ function showRankModal(rank, isUp){
 /* ======================= PENALTY SYSTEM (rank demotion) ======================= */
 function checkPenalty(){
   if(!state.onboarded) return;
+  if(penaltyHold) return; // see SAFE CLOUD SYNC: wait until this device has compared itself with the cloud
   const today = todayStr();
   if(!state.lastQuestDate) return;
   const todayIsRest = isRestDay(new Date());
@@ -4930,6 +5150,17 @@ function lbWeekId(offsetWeeks){
   dt.setUTCDate(dt.getUTCDate() + (dow===0 ? -6 : 1-dow) + 7*(offsetWeeks||0));
   return dt.toISOString().slice(0,10); // the Monday of that week
 }
+// "Active today" must follow each hunter's OWN calendar day, not UTC. A profile stores the date of
+// its owner's last XP in the owner's local time (activeDay) plus their UTC offset in minutes (tz);
+// a viewer works out what day it is for that hunter right now and compares.
+function localDayStr(){
+  const d = new Date();
+  return d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0') + '-' + String(d.getDate()).padStart(2,'0');
+}
+function tzNow(){ return -new Date().getTimezoneOffset(); }          // minutes ahead of UTC
+function dayInZone(tzMin){ return new Date(Date.now() + tzMin*60000).toISOString().slice(0,10); }
+function myActiveDay(){ return state.lastXpLocalDay || state.lastXpDay || ''; }
+function isActiveToday(activeDay, tz){ return !!activeDay && activeDay === dayInZone(typeof tz === 'number' ? tz : 0); } // old profiles had no tz: UTC, as before
 function lifetimeXp(){
   const L = Math.max(1, state.level);
   return Math.max(0, 200*(L-1) + 20*(L-1)*(L-2) + Math.round(state.xp||0));
@@ -4937,6 +5168,9 @@ function lifetimeXp(){
 function currentWeekXp(){ return state.weekXpId === lbWeekId() ? Math.max(0, Math.round(state.weekXp||0)) : 0; }
 // Called from addXP so every XP source (quests, focus, bosses…) counts toward the week.
 function trackWeekXp(amount){
+  if(!(amount > 0)) return; // penalties never count toward weekly XP or 'active today'
+  state.lastXpDay = todayStr();
+  state.lastXpLocalDay = localDayStr();
   const w = lbWeekId();
   if(state.weekXpId !== w){ state.weekXpId = w; state.weekXp = 0; }
   state.weekXp += amount;
@@ -4953,9 +5187,13 @@ function buildLbEntry(){
 var lbPushTimer = null, lbLastSig = null; // var (not let): save() can run before this line at startup
 function lbUser(){ return (window.CloudSync && CloudSync.getUser()) || null; }
 function scheduleLeaderboardPush(){
-  if(!state.lbOptIn || !lbUser()) return;
+  if((!state.lbOptIn && !state.friendsOn && !state.guildId) || !lbUser()) return;
   clearTimeout(lbPushTimer);
-  lbPushTimer = setTimeout(()=>{ pushLeaderboardNow(false); }, 8000);
+  lbPushTimer = setTimeout(()=>{
+    pushLeaderboardNow(false).catch(e=>console.error('Leaderboard push failed', e));
+    pushHunterNow(false).catch(e=>console.error('Friends profile push failed', e));
+    pushGuildMemberNow(false);
+  }, 8000);
 }
 async function pushLeaderboardNow(force){
   if(!state.lbOptIn || !lbUser()) return;
@@ -4977,6 +5215,11 @@ const LB_KIND_META = {
 const $lb = id => document.getElementById(id);
 
 function renderSocialView(force){
+  $lb('lb-panel').style.display = socMode === 'rank' ? '' : 'none';
+  $lb('fr-panel').style.display = socMode === 'friends' ? '' : 'none';
+  $lb('gd-panel').style.display = socMode === 'guild' ? '' : 'none';
+  if(socMode === 'friends'){ renderFriendsView(force); return; }
+  if(socMode === 'guild'){ renderGuildView(force); return; }
   const user = lbUser();
   $lb('lb-gate').style.display = !user ? 'block' : 'none';
   $lb('lb-optin').style.display = (user && !state.lbOptIn) ? 'block' : 'none';
@@ -5040,7 +5283,7 @@ document.querySelectorAll('#lb-tabs .preset-chip').forEach(chip=>{
     loadLeaderboard(false);
   });
 });
-$lb('lb-refresh').addEventListener('click', ()=> loadLeaderboard(true));
+$lb('lb-refresh').addEventListener('click', ()=>{ if(socMode === 'friends') loadFriends(true); else if(socMode === 'guild') loadGuild(true); else loadLeaderboard(true); });
 // The rankings live behind the round podium button in the status bar (not the tab bar,
 // which is already full). Tapping it again, or any tab, leaves the rankings.
 function openSocialView(){
@@ -5053,9 +5296,50 @@ function openSocialView(){
   document.getElementById('view-social').classList.add('active');
   document.getElementById('lb-open-btn').classList.add('on');
   window.scrollTo(0,0);
+  if(socBadgeCount > 0) setSocMode(state.friendsOn ? 'friends' : state.guildId ? 'guild' : socMode); // something waiting: open straight to it
   renderSocialView(false);
 }
-document.getElementById('lb-open-btn').addEventListener('click', openSocialView);
+document.getElementById('lb-open-btn').addEventListener('click', ()=>{ hideLbIntro(); openSocialView(); });
+
+// One-time pointer so people notice the podium button. Shown once the app is actually on
+// screen (after setup, the injury question and the guided tour are out of the way), then
+// remembered in the save so it never returns — including on other devices.
+var lbIntroTimer = null;
+function hideLbIntro(){
+  const c = document.getElementById('lb-callout');
+  const b = document.getElementById('lb-open-btn');
+  if(b) b.classList.remove('pulse');
+  if(c){ c.classList.add('out'); setTimeout(()=> c.remove(), 450); }
+}
+function showLbIntro(){
+  if(state.seenLbIntro || document.getElementById('lb-callout')) return;
+  state.seenLbIntro = true;
+  save();
+  const callout = document.createElement('div');
+  callout.id = 'lb-callout';
+  callout.innerHTML = '<div class="lc-tag">NEW · RANKINGS</div><div class="lc-text">Compete with hunters worldwide on weekly XP, level and streaks. Tap the podium to see where you stand.</div><div class="lc-x" aria-label="Dismiss">✕</div>';
+  callout.addEventListener('click', e=>{
+    hideLbIntro();
+    if(!e.target.classList.contains('lc-x')) openSocialView();
+  });
+  document.getElementById('lb-wrap').appendChild(callout);
+  document.getElementById('lb-open-btn').classList.add('pulse');
+  setTimeout(hideLbIntro, 16000);
+}
+function maybeShowLbIntro(){
+  if(!state.onboarded || state.seenLbIntro || lbIntroTimer) return;
+  function hidden(id){ const e = document.getElementById(id); return !e || getComputedStyle(e).display === 'none'; }
+  function clear(){ return hidden('onboarding') && hidden('awaken') && hidden('splash-screen') && !document.getElementById('penalty-zone')
+    && !document.querySelector('.modal-bg') && !document.getElementById('tour-root'); }
+  let tries = 0;
+  lbIntroTimer = setInterval(()=>{
+    if(state.seenLbIntro || ++tries > 120){ clearInterval(lbIntroTimer); lbIntroTimer = null; return; }
+    if(!clear()) return;
+    clearInterval(lbIntroTimer); lbIntroTimer = null;
+    // The guided tour opens ~1s after the app is ready; give it room, then re-check.
+    setTimeout(()=>{ if(clear() && !document.getElementById('lb-open-btn').classList.contains('on')) showLbIntro(); else maybeShowLbIntro(); }, 2400);
+  }, 800);
+}
 $lb('lb-goto-profile').addEventListener('click', ()=> document.querySelector('.tab[data-view="profile"]').click());
 $lb('lb-join').addEventListener('click', async ()=>{
   const btn = $lb('lb-join');
@@ -5083,24 +5367,704 @@ $lb('lb-leave').addEventListener('click', async ()=>{
   renderSocialView();
 });
 
-let cloudPushTimer = null;
-// Debounced so rapid-fire local saves (which happen constantly — every stat tick,
-// every checkbox) collapse into one Firestore write a few seconds after things settle,
-// instead of hammering the network on every single keystroke-adjacent save().
-function scheduleCloudPush(){
-  if(!window.CloudSync || !CloudSync.getUser()) return;
-  clearTimeout(cloudPushTimer);
-  cloudPushTimer = setTimeout(pushLocalToCloud, 4000);
+/* ======================= FRIENDS ======================= */
+// Public-to-friends profile lives in `hunters/{uid}` (readable only by accepted friends — the
+// security rules check the friendship). Friends are found by an unguessable hunter code stored
+// in `hunter_codes/{code}`, requests/acceptance live in `friendships/{pairId}`, and nudges in
+// `nudges/{toUid}/inbox/{fromUid}` (one slot per sender, rate-limited by the rules).
+const HUNTER_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+function genHunterCode(){
+  const a = new Uint32Array(8);
+  window.crypto.getRandomValues(a);
+  let s = '';
+  for(let i=0;i<8;i++) s += HUNTER_CODE_ALPHABET[a[i] % HUNTER_CODE_ALPHABET.length];
+  return s.slice(0,4) + '-' + s.slice(4);
 }
-async function pushLocalToCloud(){
-  if(!window.CloudSync || !CloudSync.getUser()) return;
+function normalizeHunterCode(raw){
+  const t = String(raw||'').toUpperCase().replace(/[^A-Z0-9]/g,'');
+  if(t.length !== 8) return null;
+  for(const ch of t){ if(HUNTER_CODE_ALPHABET.indexOf(ch) < 0) return null; }
+  return t.slice(0,4) + '-' + t.slice(4);
+}
+const NUDGE_MSGS = [
+  "Your quests are waiting, Hunter.",
+  "Don't break the streak — get a session in!",
+  "The squad trains today. Join us.",
+  "One workout. That's all it takes."
+];
+function myHunterName(){ return String(state.profile.name || 'Hunter').trim().slice(0,20) || 'Hunter'; }
+function agoText(ms){
+  const m = Math.max(0, Math.round((Date.now()-ms)/60000));
+  if(m < 2) return 'just now';
+  if(m < 60) return m + 'm ago';
+  const h = Math.round(m/60);
+  return h < 24 ? h + 'h ago' : Math.round(h/24) + 'd ago';
+}
+function lsJSON(key, fallback){ try{ const v = JSON.parse(localStorage.getItem(key)); return v == null ? fallback : v; }catch(e){ return fallback; } }
+function lsSet(key, val){ try{ localStorage.setItem(key, JSON.stringify(val)); }catch(e){} }
+const NUDGE_COOLDOWN_MS = 8*3600*1000; // matches the 8h limit in firestore.rules
+
+var hunterLastSig = null;
+async function pushHunterNow(force){
+  if(!state.friendsOn || !state.hunterCode || !lbUser()) return;
+  const entry = Object.assign(buildLbEntry(), { code: state.hunterCode, weekId: lbWeekId(), activeDay: myActiveDay(), tz: tzNow() });
+  const sig = JSON.stringify(entry);
+  if(!force && sig === hunterLastSig) return;
+  await CloudSync.publishHunter(entry);
+  hunterLastSig = sig;
+}
+
+var socMode = 'rank', socBadgeCount = 0, socLastCheck = 0, lastSocialNotice = '';
+var frCache = null;
+
+function setSocMode(mode){
+  socMode = mode;
+  document.querySelectorAll('#soc-tabs .preset-chip').forEach(c=> c.classList.toggle('active', c.dataset.mode === mode));
+}
+function applySocialBadge(count){
+  socBadgeCount = count;
+  const b = document.getElementById('lb-open-btn');
+  if(b) b.classList.toggle('badge', count > 0);
+}
+function unseenNudges(nudges){
+  const seen = lsJSON('systemNudgeSeen', 0);
+  return (nudges||[]).filter(n => n.sentAtMs > seen).sort((a,b)=> b.sentAtMs - a.sentAtMs);
+}
+async function fetchSocialInbox(me){
+  const [ships, nudges] = await Promise.all([CloudSync.listFriendships(), CloudSync.listNudges()]);
+  return {
+    ships,
+    incoming: ships.filter(f => f.status === 'pending' && f.requester !== me),
+    nudges
+  };
+}
+// Updates the red dot on the podium button and, once per new item, tells you about it.
+function notifySocial(inbox){
+  socNudges = inbox.nudges; socIncoming = inbox.incoming.length;
+  const fresh = unseenNudges(inbox.nudges);
+  const count = inbox.incoming.length + fresh.length;
+  applySocialBadge(count);
+  const key = inbox.incoming.map(f=>f.id).join(',') + '|' + fresh.map(n=>n.sentAtMs).join(',');
+  const viewing = document.getElementById('view-social').classList.contains('active') && socMode === 'friends';
+  if(count && key !== lastSocialNotice && !viewing){
+    lastSocialNotice = key;
+    if(fresh.length){
+      toast('<b>⚡ NUDGE FROM ' + escText(fresh[0].fromName||'A FRIEND').toUpperCase() + '</b><br>' + escText(fresh[0].msg||''), null, 5000);
+    } else {
+      const f = inbox.incoming[0];
+      toast('<b>FRIEND REQUEST</b><br>' + escText(f.requesterName||'A hunter') + ' wants to train with you', null, 5000);
+    }
+  }
+}
+async function refreshSocialBadge(force){
+  if((!state.friendsOn && !state.guildId) || !window.CloudSync || !lbUser()){ applySocialBadge(0); return; }
+  if(!force && Date.now() - socLastCheck < 60000) return;
+  socLastCheck = Date.now();
+  try{ notifySocial(await fetchSocialInbox(lbUser().uid)); }catch(err){ console.error('Social check failed', err); }
+}
+document.addEventListener('visibilitychange', ()=>{ if(document.visibilityState === 'visible') refreshSocialBadge(false); });
+setInterval(()=>{ if(document.visibilityState === 'visible') refreshSocialBadge(false); }, 5*60*1000);
+
+function renderFriendsView(force){
+  const user = lbUser();
+  $lb('fr-gate').style.display = !user ? 'block' : 'none';
+  $lb('fr-optin').style.display = (user && !state.friendsOn) ? 'block' : 'none';
+  $lb('fr-main').style.display = (user && state.friendsOn) ? 'block' : 'none';
+  $lb('lb-refresh').style.display = (user && state.friendsOn) ? 'inline' : 'none';
+  if(user && state.friendsOn) loadFriends(force);
+}
+async function loadFriends(force){
+  const user = lbUser();
+  const root = $lb('fr-main');
+  if(!force && frCache && Date.now() - frCache.t < 45000){ drawFriends(frCache.data); return; }
+  if(!frCache) root.innerHTML = '<div style="font-size:12.5px; color:var(--ink-faint); text-align:center; padding:14px 0;">Loading friends…</div>';
   try{
-    await CloudSync.saveCloudState(state);
+    await pushHunterNow(!!force);
+    const inbox = await fetchSocialInbox(user.uid);
+    const accepted = inbox.ships.filter(f => f.status === 'accepted');
+    const friends = await Promise.all(accepted.map(async f=>{
+      const other = f.users.find(u => u !== user.uid);
+      const profile = await CloudSync.getHunter(other);
+      return { pairId:f.id, uid:other, name:(profile && profile.name) || (f.names && f.names[other]) || 'Hunter', profile };
+    }));
+    const data = { friends, incoming: inbox.incoming, outgoing: inbox.ships.filter(f => f.status === 'pending' && f.requester === user.uid), nudges: inbox.nudges };
+    frCache = { t:Date.now(), data };
+    notifySocial({ incoming: data.incoming, nudges: data.nudges });
+    drawFriends(data);
+  }catch(err){
+    console.error('Friends load failed', err);
+    const denied = err && (err.code === 'permission-denied' || /permission/i.test(err.message||''));
+    root.innerHTML = `<div style="font-size:12.5px; color:var(--ink-dim); text-align:center; padding:14px 0; line-height:1.6;">${
+      denied ? "Friends aren't switched on yet — the updated Firestore rules still need to be published in the Firebase console."
+             : "Couldn't load friends. Check your connection and tap Refresh."}</div>`;
+  }
+}
+function drawFriends(data){
+  const root = $lb('fr-main');
+  const me = lbUser();
+  const week = lbWeekId(), today = todayStr();
+  const sentMap = lsJSON('systemNudgeSent', {});
+  const fresh = unseenNudges(data.nudges);
+
+  // board rows: friends + you, ranked by this week's XP
+  const mine = buildLbEntry();
+  const rows = data.friends.map(f=>{
+    const p = f.profile;
+    return { uid:f.uid, pairId:f.pairId, name:f.name, rank:p ? p.rank : 'E', level:p ? p.level : 1,
+      weekXp: p && p.weekId === week ? (p.weekXp||0) : 0, streak: p ? (p.streak||0) : 0,
+      active: !!(p && isActiveToday(p.activeDay, p.tz)), hidden: !p, me:false };
+  });
+  rows.push({ uid:me.uid, name:mine.name, rank:mine.rank, level:mine.level, weekXp:mine.weekXp, streak:mine.streak, active: isActiveToday(myActiveDay(), tzNow()), hidden:false, me:true });
+  rows.sort((a,b)=> b.weekXp - a.weekXp);
+
+  const rowHtml = rows.map((r,i)=>{
+    const rk = ['E','D','C','B','A','S'].includes(r.rank) ? r.rank : 'E';
+    let right = '';
+    if(!r.me){
+      const sentAt = sentMap[r.uid] || 0;
+      const cooling = Date.now() - sentAt < NUDGE_COOLDOWN_MS;
+      if(!r.hidden && !r.active){
+        right += cooling ? `<button class="fr-mini ok" disabled title="Nudge sent">✓</button>`
+                         : `<button class="fr-mini" data-act="nudge" data-uid="${escText(r.uid)}" title="Nudge ${escText(r.name)}">⚡</button>`;
+      }
+      right += `<button class="fr-mini" data-act="remove" data-pair="${escText(r.pairId)}" data-name="${escText(r.name)}" title="Remove friend">✕</button>`;
+    }
+    const status = r.hidden ? '<span style="color:var(--ink-faint);">profile hidden</span>'
+      : r.active ? '<span style="color:var(--good);">● active today</span>' : '<span style="color:var(--ink-faint);">○ not yet today</span>';
+    return `<div class="lb-row ${r.me?'me':''}">
+      <div class="lb-pos ${i<3?'p'+(i+1):''}">${i+1}</div>
+      <div class="lb-badge" style="color:${rankColorVar(rk)};">${rk}</div>
+      <div class="lb-name">${escText(r.name)}${r.me?' (you)':''}<small class="blk">LV ${Number(r.level)||1} · 🔥${Number(r.streak)||0} · ${status}</small></div>
+      <div class="lb-score">${(Number(r.weekXp)||0).toLocaleString()} XP</div>
+      ${right}
+    </div>`;
+  }).join('');
+
+  root.innerHTML = `
+    ${fresh.length ? `<div class="fr-sec">⚡ Nudges</div>
+      ${fresh.map(n=>`<div class="lb-row"><div class="lb-name"><b>${escText(n.fromName||'A friend')}</b> — ${escText(n.msg||'')}<small class="blk">${agoText(n.sentAtMs)}</small></div></div>`).join('')}
+      <button class="btn full" data-act="dismiss-nudges" style="margin-top:10px;">Got it</button>` : ''}
+
+    ${data.incoming.length ? `<div class="fr-sec">Friend Requests</div>
+      ${data.incoming.map(f=>`<div class="lb-row"><div class="lb-name">${escText(f.requesterName||'A hunter')}<small class="blk">wants to train with you</small></div>
+        <button class="btn primary" style="padding:6px 12px;" data-act="accept" data-pair="${escText(f.id)}">Accept</button>
+        <button class="fr-mini" data-act="decline" data-pair="${escText(f.id)}" title="Decline">✕</button></div>`).join('')}` : ''}
+
+    <div class="fr-sec">Friends · This Week</div>
+    ${rows.length > 1 ? rowHtml : `<div style="font-size:12.5px; color:var(--ink-faint); padding:8px 0 4px; line-height:1.5;">No friends yet. Share your code below, or enter a friend's code to send a request.</div>`}
+
+    ${rows.length > 1 ? '<div style="font-size:10.5px; color:var(--ink-faint); margin-top:10px; line-height:1.5;">● active today = earned XP today, by each hunter\'s own time zone.</div>' : ''}
+
+    <div class="fr-sec">Your Hunter Code</div>
+    <div class="fr-codebox"><b>${escText(state.hunterCode||'')}</b><button class="btn" id="fr-copy" style="padding:6px 12px;">Copy</button></div>
+
+    <div class="fr-sec">Add a Friend</div>
+    <div style="display:flex; gap:8px;">
+      <div class="field" style="flex:1; margin:0;"><input id="fr-code-input" placeholder="ABCD-EFGH" maxlength="9" autocapitalize="characters" autocomplete="off" spellcheck="false" style="text-transform:uppercase; letter-spacing:.1em;"></div>
+      <button class="btn primary" id="fr-add-btn">Add</button>
+    </div>
+
+    ${data.outgoing.length ? `<div class="fr-sec">Sent Requests</div>
+      ${data.outgoing.map(f=>{ const other = f.users.find(u=>u!==me.uid); return `<div class="lb-row"><div class="lb-name">${escText((f.names&&f.names[other])||'Hunter')}<small class="blk">waiting for them to accept</small></div>
+        <button class="fr-mini" data-act="cancel" data-pair="${escText(f.id)}" title="Cancel request">✕</button></div>`; }).join('')}` : ''}
+
+    <button class="btn full" id="fr-off" style="margin-top:20px;">Turn Off Friends</button>
+  `;
+  bindFriendsUI(root);
+}
+async function friendAction(fn, okMsg){
+  try{ await fn(); frCache = null; if(okMsg) toast(okMsg); await loadFriends(true); }
+  catch(err){ console.error(err); toast('<b>SOMETHING WENT WRONG</b><br>Check your connection and try again.', 'danger'); }
+}
+function bindFriendsUI(root){
+  root.querySelectorAll('[data-act]').forEach(el=>{
+    el.addEventListener('click', ()=>{
+      const act = el.dataset.act, pair = el.dataset.pair;
+      if(act === 'accept') friendAction(()=> CloudSync.respondFriendship(pair,'accept'), '<b>FRIEND ADDED</b><br>You are now training together.');
+      else if(act === 'decline' || act === 'cancel') friendAction(()=> CloudSync.respondFriendship(pair,'delete'));
+      else if(act === 'remove'){
+        if(confirm('Remove ' + (el.dataset.name||'this friend') + ' from your friends?')) friendAction(()=> CloudSync.respondFriendship(pair,'delete'), 'Friend removed.');
+      }
+      else if(act === 'dismiss-nudges') dismissNudges();
+      else if(act === 'nudge') sendNudgeTo(el);
+    });
+  });
+  $lb('fr-copy').addEventListener('click', async ()=>{
+    try{ await navigator.clipboard.writeText(state.hunterCode); toast('<b>CODE COPIED</b><br>Send it to a friend.'); }
+    catch(e){ toast('Your code: ' + escText(state.hunterCode)); }
+  });
+  $lb('fr-add-btn').addEventListener('click', ()=> addFriendByCode($lb('fr-code-input').value));
+  $lb('fr-code-input').addEventListener('keydown', e=>{ if(e.key === 'Enter') addFriendByCode(e.target.value); });
+  $lb('fr-off').addEventListener('click', disableFriends);
+}
+async function sendNudgeTo(btn){
+  const uid = btn.dataset.uid;
+  btn.disabled = true;
+  const msg = NUDGE_MSGS[Math.floor(Math.random()*NUDGE_MSGS.length)];
+  try{
+    await CloudSync.sendNudge(uid, myHunterName(), msg, btn.dataset.gid || null);
+    const sent = lsJSON('systemNudgeSent', {}); sent[uid] = Date.now(); lsSet('systemNudgeSent', sent);
+    btn.textContent = '✓'; btn.classList.add('ok');
+    toast('<b>⚡ NUDGE SENT</b><br>They\'ll see it next time they open the app.');
+  }catch(err){
+    console.error(err);
+    btn.disabled = false;
+    toast('<b>COULDN\'T NUDGE</b><br>You can nudge each friend once every 8 hours.', 'danger');
+  }
+}
+async function addFriendByCode(raw){
+  const code = normalizeHunterCode(raw);
+  if(!code){ toast('<b>INVALID CODE</b><br>Hunter codes look like ABCD-EFGH.', 'danger'); return; }
+  if(code === state.hunterCode){ toast("That's your own code!", 'danger'); return; }
+  try{
+    const target = await CloudSync.lookupCode(code);
+    if(!target){ toast('<b>NO HUNTER FOUND</b><br>Double-check the code.', 'danger'); return; }
+    if(target.uid === lbUser().uid){ toast("That's your own code!", 'danger'); return; }
+    const existing = await CloudSync.getFriendship(target.uid);
+    if(existing){
+      const nm = escText(target.name || 'This hunter');
+      if(existing.status === 'accepted') toast('<b>ALREADY FRIENDS</b><br>' + nm + ' is already on your list.');
+      else if(existing.requester === lbUser().uid) toast('<b>REQUEST ALREADY SENT</b><br>Waiting for ' + nm + ' to accept.');
+      else { toast('<b>' + nm + ' ALREADY ADDED YOU</b><br>Accept their request below.'); frCache = null; loadFriends(true); }
+      return;
+    }
+    await CloudSync.sendFriendRequest({ uid:target.uid, name:target.name }, myHunterName());
+    frCache = null;
+    toast('<b>REQUEST SENT</b><br>' + escText(target.name || 'They') + ' will see it next time they open the app.');
+    loadFriends(true);
+  }catch(err){
+    console.error(err);
+    toast('<b>COULDN\'T SEND REQUEST</b><br>Check your connection — and that the Friends rules are published.', 'danger');
+  }
+}
+async function enableFriends(){
+  const btn = $lb('fr-enable');
+  btn.disabled = true;
+  try{
+    let code = state.hunterCode;
+    if(!code){
+      for(let i=0; i<6 && !code; i++){
+        const candidate = genHunterCode();
+        try{ await CloudSync.claimHunterCode(candidate, myHunterName()); code = candidate; }
+        catch(e){ if(!(e && e.code === 'permission-denied')) throw e; } // taken (or rules missing) — try another
+      }
+      if(!code) throw new Error('no-code');
+      state.hunterCode = code;
+    }
+    state.friendsOn = true;
+    save();
+    await pushHunterNow(true);
+    toast('<b>FRIENDS ENABLED</b><br>Your hunter code is ' + escText(code));
+  }catch(err){
+    console.error(err);
+    state.friendsOn = false;
+    toast('<b>COULDN\'T ENABLE FRIENDS</b><br>The updated Firestore rules may not be published yet.', 'danger');
+  }
+  btn.disabled = false;
+  frCache = null;
+  renderSocialView(true);
+}
+async function disableFriends(){
+  if(!confirm('Turn off Friends? Your code stops working and friends can no longer see your progress.')) return;
+  const code = state.hunterCode;
+  state.friendsOn = false; state.hunterCode = null; hunterLastSig = null;
+  save();
+  try{ await CloudSync.releaseHunter(code); }catch(err){ console.error(err); }
+  frCache = null; applySocialBadge(0);
+  toast('<b>FRIENDS OFF</b><br>Your profile is no longer shared.');
+  renderSocialView();
+}
+document.querySelectorAll('#soc-tabs .preset-chip').forEach(chip=>{
+  chip.addEventListener('click', ()=>{ setSocMode(chip.dataset.mode); renderSocialView(false); });
+});
+$lb('fr-enable').addEventListener('click', enableFriends);
+$lb('fr-goto-profile').addEventListener('click', ()=> document.querySelector('.tab[data-view="profile"]').click());
+
+/* ======================= GUILDS ======================= */
+// A guild is `guilds/{gid}` (readable only by its members), found by an invite code in
+// `guild_codes/{code}`. Each member keeps their own stats up to date in
+// `guilds/{gid}/members/{uid}`; the guild's weekly total is simply the sum of those, computed
+// on screen. `state.guildId` (saved + cloud-synced) is how a device remembers which guild it is in.
+const GUILD_GOALS = [1000, 2500, 5000, 10000, 25000];
+const GUILD_DEFAULT_GOAL = 2500;
+const GUILD_REWARD_GOLD = 100;
+var gdCache = null, guildLastSig = null;
+var socNudges = [], socIncoming = 0;
+
+function guildStats(){ return Object.assign(buildLbEntry(), { weekId: lbWeekId(), activeDay: myActiveDay(), tz: tzNow() }); }
+async function pushGuildMemberNow(force){
+  if(!state.guildId || !lbUser()) return;
+  const entry = guildStats();
+  const sig = state.guildId + JSON.stringify(entry);
+  if(!force && sig === guildLastSig) return;
+  try{ await CloudSync.updateGuildMember(state.guildId, entry); guildLastSig = sig; }
+  catch(err){ console.error('Guild stats push failed (removed from the guild?)', err); } // loadGuild() handles being removed
+}
+
+function renderGuildView(force){
+  const user = lbUser();
+  $lb('gd-gate').style.display = !user ? 'block' : 'none';
+  $lb('gd-none').style.display = (user && !state.guildId) ? 'block' : 'none';
+  $lb('gd-main').style.display = (user && state.guildId) ? 'block' : 'none';
+  $lb('lb-refresh').style.display = (user && state.guildId) ? 'inline' : 'none';
+  if(user && state.guildId) loadGuild(force);
+}
+function guildGone(msg){
+  state.guildId = null; guildLastSig = null; gdCache = null;
+  save();
+  toast('<b>GUILD</b><br>' + msg, 'danger');
+  renderSocialView();
+}
+async function loadGuild(force){
+  const gid = state.guildId, root = $lb('gd-main');
+  if(!force && gdCache && gdCache.gid === gid && Date.now() - gdCache.t < 45000){ drawGuild(gdCache.data); return; }
+  if(!gdCache) root.innerHTML = '<div style="font-size:12.5px; color:var(--ink-faint); text-align:center; padding:14px 0;">Loading guild…</div>';
+  try{
+    const guild = await CloudSync.getGuild(gid);
+    if(!guild){ guildGone("You're no longer in that guild — it was disbanded or you were removed."); return; }
+    await pushGuildMemberNow(!!force);
+    const [members, nudges] = await Promise.all([CloudSync.listGuildMembers(gid), CloudSync.listNudges()]);
+    socNudges = nudges;
+    applySocialBadge(socIncoming + unseenNudges(nudges).length);
+    gdCache = { gid, t:Date.now(), data:{ guild, members, nudges } };
+    drawGuild(gdCache.data);
+  }catch(err){
+    console.error('Guild load failed', err);
+    const denied = err && (err.code === 'permission-denied' || /permission/i.test(err.message||''));
+    root.innerHTML = `<div style="font-size:12.5px; color:var(--ink-dim); text-align:center; padding:14px 0; line-height:1.6;">${
+      denied ? "Guilds aren't switched on yet — the updated Firestore rules still need to be published in the Firebase console."
+             : "Couldn't load your guild. Check your connection and tap Refresh."}</div>`;
+  }
+}
+function guildTotals(d){
+  const week = lbWeekId(), me = lbUser().uid;
+  const rows = d.members.map(m=>{
+    const isMe = m.uid === me;
+    // your own row uses live numbers, since your latest XP may not have been uploaded yet
+    const wk = isMe ? currentWeekXp() : (m.weekId === week ? (m.weekXp||0) : 0);
+    const active = isMe ? isActiveToday(myActiveDay(), tzNow()) : isActiveToday(m.activeDay, m.tz);
+    return { uid:m.uid, name:isMe ? myHunterName() : m.name, rank:isMe ? state.rank : m.rank, level:isMe ? state.level : m.level,
+      streak:isMe ? state.streak : m.streak, role:m.role, wk, active, me:isMe };
+  }).sort((a,b)=> b.wk - a.wk);
+  const total = rows.reduce((s,r)=> s + r.wk, 0);
+  const goal = d.guild.weeklyGoal || GUILD_DEFAULT_GOAL;
+  return { rows, total, goal, reached: total >= goal };
+}
+function drawGuild(d){
+  const root = $lb('gd-main');
+  const me = lbUser().uid;
+  const g = d.guild, isLeader = g.leader === me;
+  const t = guildTotals(d);
+  const pct = Math.min(100, Math.round(t.total / t.goal * 100));
+  const claimed = state.guildClaimWeek === lbWeekId();
+  const sentMap = lsJSON('systemNudgeSent', {});
+  const fresh = unseenNudges(d.nudges);
+
+  const rowHtml = t.rows.map((r,i)=>{
+    const rk = ['E','D','C','B','A','S'].includes(r.rank) ? r.rank : 'E';
+    let right = '';
+    if(!r.me){
+      if(!r.active){
+        const cooling = Date.now() - (sentMap[r.uid]||0) < NUDGE_COOLDOWN_MS;
+        right += cooling ? `<button class="fr-mini ok" disabled title="Nudge sent">✓</button>`
+                         : `<button class="fr-mini" data-act="nudge" data-uid="${escText(r.uid)}" data-gid="${escText(state.guildId)}" title="Nudge ${escText(r.name)}">⚡</button>`;
+      }
+      if(isLeader) right += `<button class="fr-mini" data-act="kick" data-uid="${escText(r.uid)}" data-name="${escText(r.name)}" title="Remove from guild">✕</button>`;
+    }
+    return `<div class="lb-row ${r.me?'me':''}">
+      <div class="lb-pos ${i<3?'p'+(i+1):''}">${i+1}</div>
+      <div class="lb-badge" style="color:${rankColorVar(rk)};">${rk}</div>
+      <div class="lb-name">${r.role==='leader'?'👑 ':''}${escText(r.name)}${r.me?' (you)':''}<small class="blk">LV ${Number(r.level)||1} · 🔥${Number(r.streak)||0} · ${r.active ? '<span style="color:var(--good);">● active today</span>' : '<span style="color:var(--ink-faint);">○ not yet today</span>'}</small></div>
+      <div class="lb-score">${(Number(r.wk)||0).toLocaleString()} XP</div>
+      ${right}
+    </div>`;
+  }).join('');
+
+  root.innerHTML = `
+    ${fresh.length ? `<div class="fr-sec" style="margin-top:0;">⚡ Nudges</div>
+      ${fresh.map(n=>`<div class="lb-row"><div class="lb-name"><b>${escText(n.fromName||'A guildmate')}</b> — ${escText(n.msg||'')}<small class="blk">${agoText(n.sentAtMs)}</small></div></div>`).join('')}
+      <button class="btn full" data-act="dismiss-nudges" style="margin-top:10px;">Got it</button>` : ''}
+
+    <div class="fr-sec" style="${fresh.length ? '' : 'margin-top:0;'}">Guild</div>
+    <div style="display:flex; align-items:baseline; gap:10px; flex-wrap:wrap;">
+      <b style="font-size:20px; color:var(--ink);">${escText(g.name)}</b>
+      <span style="font-family:var(--mono); font-size:11px; color:var(--ink-faint);">${d.members.length} hunter${d.members.length===1?'':'s'}</span>
+    </div>
+
+    <div class="fr-sec">Weekly Guild Goal</div>
+    <div style="display:flex; justify-content:space-between; font-family:var(--mono); font-size:12px; margin-bottom:6px;">
+      <span>${t.total.toLocaleString()} / ${t.goal.toLocaleString()} XP</span>
+      <span style="color:${t.reached?'var(--good)':'var(--ink-faint)'};">${pct}%</span>
+    </div>
+    <div class="xpbar" style="--pct:${pct}%;"><i></i></div>
+    ${t.reached && !claimed ? `<button class="btn primary full" data-act="claim" style="margin-top:12px;">Goal reached! Claim +${GUILD_REWARD_GOLD} ◆</button>`
+      : t.reached ? `<div style="font-size:12px; color:var(--good); margin-top:10px;">✓ Guild reward claimed this week</div>`
+      : `<div style="font-size:11.5px; color:var(--ink-faint); margin-top:8px; line-height:1.5;">Reach the goal together to unlock +${GUILD_REWARD_GOLD} ◆ for every member. Resets every Monday.</div>`}
+    ${isLeader ? `<div class="preset-row" style="margin-top:12px;">${GUILD_GOALS.map(n=>`<div class="preset-chip ${n===t.goal?'active':''}" data-act="goal" data-goal="${n}">${n>=1000?(n/1000)+'k':n}</div>`).join('')}</div>
+      <div style="font-size:11px; color:var(--ink-faint); margin-top:6px;">Leader: tap to change the weekly goal.</div>` : ''}
+
+    <div class="fr-sec">Members · This Week</div>
+    ${rowHtml}
+    <div style="font-size:10.5px; color:var(--ink-faint); margin-top:10px; line-height:1.5;">● active today = earned XP today, by each hunter's own time zone.</div>
+
+    <div class="fr-sec">Invite Code</div>
+    <div class="fr-codebox"><b>${escText(g.inviteCode||'')}</b><button class="btn" id="gd-copy" style="padding:6px 12px;">Copy</button></div>
+    <div style="font-size:11px; color:var(--ink-faint); margin-top:6px;">Share this with anyone you want to join.</div>
+
+    <button class="btn full" id="gd-leave" style="margin-top:20px;">${isLeader ? 'Disband Guild' : 'Leave Guild'}</button>
+  `;
+  bindGuildUI(root, d, isLeader, t);
+}
+function dismissNudges(){
+  lsSet('systemNudgeSeen', Math.max.apply(null, socNudges.map(n=>n.sentAtMs).concat([0])));
+  applySocialBadge(socIncoming);
+  renderSocialView(false);
+}
+function bindGuildUI(root, d, isLeader, t){
+  const gid = state.guildId;
+  root.querySelectorAll('[data-act]').forEach(el=>{
+    el.addEventListener('click', async ()=>{
+      const act = el.dataset.act;
+      if(act === 'nudge') sendNudgeTo(el);
+      else if(act === 'dismiss-nudges') dismissNudges();
+      else if(act === 'claim'){
+        if(!t.reached || state.guildClaimWeek === lbWeekId()) return;
+        state.guildClaimWeek = lbWeekId();
+        state.gold += GUILD_REWARD_GOLD; // rare weekly payout, so it sits outside the daily gold cap (like boss rewards)
+        save(); renderHud(); sfx('quest');
+        toast('<b>GUILD REWARD</b><br>+' + GUILD_REWARD_GOLD + ' ◆ for hitting the weekly goal together.');
+        drawGuild(d);
+      }
+      else if(act === 'goal' && isLeader){
+        try{ await CloudSync.setGuildGoal(gid, Number(el.dataset.goal)); gdCache = null; loadGuild(true); }
+        catch(err){ console.error(err); toast('<b>COULDN\'T CHANGE GOAL</b><br>Try again in a moment.', 'danger'); }
+      }
+      else if(act === 'kick' && isLeader){
+        if(!confirm('Remove ' + (el.dataset.name||'this hunter') + ' from the guild?')) return;
+        try{ await CloudSync.kickGuildMember(gid, el.dataset.uid); gdCache = null; toast('Hunter removed.'); loadGuild(true); }
+        catch(err){ console.error(err); toast('<b>COULDN\'T REMOVE</b><br>Try again in a moment.', 'danger'); }
+      }
+    });
+  });
+  $lb('gd-copy').addEventListener('click', async ()=>{
+    try{ await navigator.clipboard.writeText(d.guild.inviteCode); toast('<b>CODE COPIED</b><br>Send it to your recruits.'); }
+    catch(e){ toast('Invite code: ' + escText(d.guild.inviteCode)); }
+  });
+  $lb('gd-leave').addEventListener('click', async ()=>{
+    const others = d.members.filter(m => m.uid !== lbUser().uid).map(m => m.uid);
+    if(isLeader){
+      if(!confirm('Disband "' + d.guild.name + '"? All ' + d.members.length + ' member(s) are removed and the invite code stops working.')) return;
+      try{ await CloudSync.disbandGuild(gid, d.guild.inviteCode, others); }
+      catch(err){ console.error(err); toast('<b>COULDN\'T DISBAND</b><br>Try again in a moment.', 'danger'); return; }
+      state.guildId = null; guildLastSig = null; gdCache = null; save();
+      toast('<b>GUILD DISBANDED</b>'); renderSocialView();
+    } else {
+      if(!confirm('Leave "' + d.guild.name + '"?')) return;
+      try{ await CloudSync.leaveGuild(gid); }
+      catch(err){ console.error(err); toast('<b>COULDN\'T LEAVE</b><br>Try again in a moment.', 'danger'); return; }
+      state.guildId = null; guildLastSig = null; gdCache = null; save();
+      toast('<b>LEFT GUILD</b>'); renderSocialView();
+    }
+  });
+}
+async function createGuild(rawName){
+  if(state.guildId){ toast('You are already in a guild.', 'danger'); return; }
+  const name = String(rawName||'').replace(/\s+/g,' ').trim().slice(0,24);
+  if(!name){ toast('<b>NAME YOUR GUILD</b><br>Enter a name first.', 'danger'); return; }
+  const btn = $lb('gd-create-btn'); btn.disabled = true;
+  let code = null;
+  try{
+    const gid = CloudSync.newGuildId();
+    for(let i=0; i<6 && !code; i++){
+      const candidate = genHunterCode();
+      try{ await CloudSync.claimGuildCode(candidate, { gid, name }); code = candidate; }
+      catch(e){ if(!(e && e.code === 'permission-denied')) throw e; } // taken (or rules missing) — try another
+    }
+    if(!code) throw new Error('no-code');
+    try{
+      await CloudSync.createGuildDoc(gid, { name, inviteCode: code, weeklyGoal: GUILD_DEFAULT_GOAL });
+      await CloudSync.createGuildMember(gid, guildStats(), 'leader', code);
+    }catch(e){ try{ await CloudSync.releaseGuildCode(code); }catch(_){} throw e; }
+    state.guildId = gid; guildLastSig = null; gdCache = null;
+    save();
+    toast('<b>GUILD CREATED</b><br>Invite code: ' + escText(code));
+  }catch(err){
+    console.error(err);
+    toast('<b>COULDN\'T CREATE GUILD</b><br>The updated Firestore rules may not be published yet.', 'danger');
+  }
+  btn.disabled = false;
+  renderSocialView(true);
+}
+async function joinGuild(raw){
+  if(state.guildId){ toast('You are already in a guild.', 'danger'); return; }
+  const code = normalizeHunterCode(raw);
+  if(!code){ toast('<b>INVALID CODE</b><br>Guild codes look like ABCD-EFGH.', 'danger'); return; }
+  const btn = $lb('gd-join-btn'); btn.disabled = true;
+  try{
+    const info = await CloudSync.lookupGuildCode(code);
+    if(!info){ toast('<b>NO GUILD FOUND</b><br>Double-check the code.', 'danger'); btn.disabled = false; return; }
+    await CloudSync.createGuildMember(info.gid, guildStats(), 'member', code);
+    state.guildId = info.gid; guildLastSig = null; gdCache = null;
+    save();
+    toast('<b>JOINED ' + escText(String(info.name||'GUILD')).toUpperCase() + '</b><br>Welcome to the guild, Hunter.');
+  }catch(err){
+    console.error(err);
+    toast('<b>COULDN\'T JOIN</b><br>Check the code — and that the Guild rules are published.', 'danger');
+  }
+  btn.disabled = false;
+  renderSocialView(true);
+}
+$lb('gd-create-btn').addEventListener('click', ()=> createGuild($lb('gd-name-input').value));
+$lb('gd-name-input').addEventListener('keydown', e=>{ if(e.key === 'Enter') createGuild(e.target.value); });
+$lb('gd-join-btn').addEventListener('click', ()=> joinGuild($lb('gd-join-input').value));
+$lb('gd-join-input').addEventListener('keydown', e=>{ if(e.key === 'Enter') joinGuild(e.target.value); });
+$lb('gd-goto-profile').addEventListener('click', ()=> document.querySelector('.tab[data-view="profile"]').click());
+
+/* ======================= SAFE CLOUD SYNC =======================
+   Every cloud save carries a revision number (`rev`). A device remembers the revision it
+   last synced to (per account, in localStorage — NOT inside the synced state), and:
+     - never writes to the cloud until it has first compared itself with the cloud;
+     - writes inside a transaction that refuses if the cloud has moved on since, so an old
+       device can no longer overwrite newer progress;
+     - on open / when you come back to the app / when the network returns, pulls newer
+       cloud progress down automatically — or asks you if BOTH sides changed.
+   The missed-day penalty is also held back on startup until that comparison is done, so a
+   stale phone can't punish you for days you already trained on another device. */
+var penaltyHold = false;
+var syncReady = false, syncBusy = false, syncConflictOpen = false, lastSafeSyncAt = 0;
+const SYNC_BASE_PREFIX = 'systemSyncBase:';
+function syncBaseKey(){ const u = window.CloudSync && CloudSync.getUser(); return u ? SYNC_BASE_PREFIX + u.uid : null; }
+function getSyncBase(){
+  try{ const k = syncBaseKey(); const raw = k && localStorage.getItem(k); return raw ? JSON.parse(raw) : null; }
+  catch(e){ return null; }
+}
+function setSyncBase(rev){
+  try{ const k = syncBaseKey(); if(k) localStorage.setItem(k, JSON.stringify({ rev: rev, sig: progressSig(state) })); }catch(e){}
+}
+function everSyncedOnThisDevice(){
+  try{ for(let i=0;i<localStorage.length;i++){ if((localStorage.key(i)||'').indexOf(SYNC_BASE_PREFIX) === 0) return true; } }catch(e){}
+  return false;
+}
+// The numbers that matter to a person's progress. If these are unchanged since the last
+// sync, this device has nothing worth protecting and can safely take the cloud's version.
+function progressSig(s){
+  return [s.level, s.xp, s.gold, (s.defeatedBosses||[]).length, s.longestStreak||0, s.questsCleared||0, s.rank].join('|');
+}
+function progressScore(s){
+  const L = Math.max(1, s.level||1);
+  return 200*(L-1) + 20*(L-1)*(L-2) + (s.xp||0);
+}
+function localChangedSinceSync(){ const b = getSyncBase(); return !b || b.sig !== progressSig(state); }
+function releasePenaltyHold(){
+  if(!penaltyHold) return;
+  penaltyHold = false;
+  if(state.onboarded) renderAll(); // re-runs the penalty check, now against up-to-date data
+}
+
+let cloudPushTimer = null;
+// Debounced so rapid-fire local saves collapse into one write a few seconds after things settle.
+function scheduleCloudPush(){
+  if(!window.CloudSync || !CloudSync.getUser() || !syncReady) return; // not until we've compared with the cloud
+  clearTimeout(cloudPushTimer);
+  cloudPushTimer = setTimeout(()=>{ pushLocalToCloud(); }, 4000);
+}
+async function pushLocalToCloud(baseRevOverride){
+  if(!window.CloudSync || !CloudSync.getUser() || !syncReady) return false;
+  const base = getSyncBase();
+  const baseRev = typeof baseRevOverride === 'number' ? baseRevOverride : (base ? base.rev : 0);
+  try{
+    const res = await CloudSync.saveCloudState(state, baseRev);
+    if(!res.ok){
+      // The cloud moved on while we weren't looking: do NOT overwrite it. Re-compare instead.
+      syncReady = false;
+      safeSync('push-rejected');
+      return false;
+    }
+    setSyncBase(res.rev);
     const lastSyncedEl = document.getElementById('cloudsync-last-synced');
     if(lastSyncedEl) lastSyncedEl.textContent = new Date().toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'});
+    return true;
   }catch(err){
     console.error('Cloud Sync push failed', err);
+    return false;
   }
+}
+
+async function safeSync(reason){
+  if(!window.CloudSync || !CloudSync.getUser()) return 'signed-out';
+  if(syncBusy || syncConflictOpen) return 'busy';
+  if(reason === 'visible' && syncReady && Date.now() - lastSafeSyncAt < 15000) return 'recent';
+  syncBusy = true;
+  try{
+    const cloudDoc = await CloudSync.loadCloudState();
+    lastSafeSyncAt = Date.now();
+    const cloudState = cloudDoc && cloudDoc.state;
+    const cloudRev = (cloudDoc && cloudDoc.rev) || 0;
+    const cloudHas = !!(cloudState && hasRealProgress(cloudState));
+    const localHas = hasRealProgress(state);
+    const base = getSyncBase();
+
+    if(!cloudHas){
+      // Nothing worth keeping in the cloud yet — first backup ever.
+      syncReady = true;
+      if(localHas){
+        await pushLocalToCloud(cloudRev);
+        toast("<b>CLOUD SYNC ENABLED</b><br>This device's progress is now backed up.");
+        return 'pushed';
+      }
+      setSyncBase(cloudRev);
+      return 'in-sync';
+    }
+    if(!base){
+      // This device has never synced with this account.
+      if(!localHas){
+        applyCloudState(cloudState, cloudRev);
+        syncReady = true;
+        toast('<b>SYNCED FROM CLOUD</b><br>Welcome back, Hunter.');
+        return 'pulled';
+      }
+      if(statesAreDifferent(state, cloudState)){ askSyncConflict(cloudState, cloudRev); return 'conflict'; }
+      setSyncBase(cloudRev); syncReady = true;
+      return 'in-sync';
+    }
+    if(cloudRev > base.rev){
+      // Another device saved since we last synced.
+      if(localChangedSinceSync() && statesAreDifferent(state, cloudState)){ askSyncConflict(cloudState, cloudRev); return 'conflict'; }
+      applyCloudState(cloudState, cloudRev);
+      syncReady = true;
+      toast('<b>UPDATED FROM YOUR OTHER DEVICE</b><br>Your progress is up to date.');
+      return 'pulled';
+    }
+    // Cloud has nothing newer than what we last saw.
+    syncReady = true;
+    if(localChangedSinceSync()){ await pushLocalToCloud(); return 'pushed'; }
+    return 'in-sync';
+  }catch(err){
+    console.error('Safe sync failed', err);
+    if(reason === 'manual' || reason === 'signin') toast('<b>CLOUD SYNC ERROR</b><br>Could not reach the cloud — check your connection and try again.', 'danger');
+    return 'error'; // syncReady stays false, so nothing gets pushed until a check succeeds
+  }finally{
+    syncBusy = false;
+    if(!syncConflictOpen) releasePenaltyHold();
+  }
+}
+function askSyncConflict(cloudState, cloudRev){
+  syncConflictOpen = true;
+  showSyncConflictModal(state, cloudState,
+    async ()=>{
+      syncConflictOpen = false; syncReady = true;
+      await pushLocalToCloud(cloudRev);
+      toast("Kept this device's progress — cloud updated to match.");
+      releasePenaltyHold();
+    },
+    ()=>{
+      syncConflictOpen = false;
+      applyCloudState(cloudState, cloudRev);
+      syncReady = true;
+      toast('<b>SYNCED FROM CLOUD</b><br>This device now matches your cloud progress.');
+      releasePenaltyHold();
+    }
+  );
 }
 
 // A rough "is there anything here actually worth protecting" check — used to decide
@@ -5118,15 +6082,17 @@ function statesAreDifferent(a, b){
 function formatSyncSummary(s){
   return `${s.rank} Rank · Level ${s.level} · ${(s.defeatedBosses||[]).length} bosses defeated · ${s.longestStreak||0}-day best streak`;
 }
-function applyCloudState(cloudState){
+function applyCloudState(cloudState, rev){
   // Routes through the same reconcileState() migration path as a normal localStorage
   // load, so an older cloud save from before some field existed still gets sane
   // defaults instead of the app choking on a missing key.
   state = reconcileState(cloudState);
   save(true); // true = skip re-pushing — this state came FROM the cloud already
+  if(typeof rev === 'number') setSyncBase(rev);
   renderAll();
   syncActivityDropdownForRole();
   maybeAskHealth();
+  maybeShowLbIntro();
 }
 
 function showSyncConflictModal(localState, cloudState, onKeepLocal, onUseCloud){
@@ -5140,9 +6106,9 @@ function showSyncConflictModal(localState, cloudState, onKeepLocal, onUseCloud){
         This device and your cloud account both have real progress, and they don't match. Pick which one to keep — the other gets overwritten.
       </p>
       <div class="profile-row"><span>This device</span><span></span></div>
-      <div style="font-family:var(--mono); font-size:11px; color:var(--ink); margin:-6px 0 12px; line-height:1.5;">${formatSyncSummary(localState)}</div>
+      <div style="font-family:var(--mono); font-size:11px; color:var(--ink); margin:-6px 0 12px; line-height:1.5;">${formatSyncSummary(localState)}${progressScore(localState) > progressScore(cloudState) ? ' <span style="color:var(--good);">← more progress</span>' : ''}</div>
       <div class="profile-row"><span>Cloud</span><span></span></div>
-      <div style="font-family:var(--mono); font-size:11px; color:var(--ink); margin:-6px 0 16px; line-height:1.5;">${formatSyncSummary(cloudState)}</div>
+      <div style="font-family:var(--mono); font-size:11px; color:var(--ink); margin:-6px 0 16px; line-height:1.5;">${formatSyncSummary(cloudState)}${progressScore(cloudState) > progressScore(localState) ? ' <span style="color:var(--good);">← more progress</span>' : ''}</div>
       <button class="btn primary full" id="sync-keep-local">Keep This Device</button>
       <button class="btn full" id="sync-use-cloud" style="margin-top:8px;">Use Cloud Version</button>
     </div>`;
@@ -5165,17 +6131,13 @@ function renderCloudSyncUI(user){
   }
 }
 
-// Applied when another signed-in device pushes a change while this one is already open —
-// applies it immediately rather than prompting, since by this point both devices are
-// already on the same account and in sync; the conflict prompt is reserved specifically
-// for resolveSyncOnSignIn() below, where two genuinely divergent histories might meet for
-// the first time. This is last-write-wins convergence, standard for personal multi-device
-// sync — not built for two people actively editing the same account at once.
+// Another device saved while this one is open. Never trust the payload blindly: only act
+// if its revision is newer than what this device last synced, then let safeSync() decide
+// (apply quietly, or ask if both sides changed).
 function handleIncomingCloudChange(data){
-  const incoming = data && data.state;
-  if(!incoming) return;
-  applyCloudState(incoming);
-  toast('<b>UPDATED FROM ANOTHER DEVICE</b><br>Synced live.');
+  const base = getSyncBase();
+  if(!syncReady || !base || ((data && data.rev) || 0) <= base.rev) return;
+  safeSync('live');
 }
 
 let cloudUnsubscribe = null;
@@ -5186,40 +6148,7 @@ function manageCloudSubscription(user){
 
 // The core "what do we actually do with two possibly-conflicting saves" decision,
 // run once right after a sign-in completes (fresh sign-in or a returning session).
-async function resolveSyncOnSignIn(){
-  let cloudDoc;
-  try{
-    cloudDoc = await CloudSync.loadCloudState();
-  }catch(err){
-    toast('<b>CLOUD SYNC ERROR</b><br>Could not reach the cloud — check your connection and try Sync Now later.', 'danger');
-    return;
-  }
-  const cloudState = cloudDoc && cloudDoc.state;
-  const localHasProgress = hasRealProgress(state);
-  const cloudHasProgress = cloudState && hasRealProgress(cloudState);
-
-  if(!cloudHasProgress){
-    // Nothing meaningful in the cloud yet — this is effectively "first sync ever."
-    await pushLocalToCloud();
-    toast("<b>CLOUD SYNC ENABLED</b><br>This device's progress is now backed up.");
-    return;
-  }
-  if(!localHasProgress){
-    // Fresh/never-used device — nothing here to lose, just pull the cloud down.
-    applyCloudState(cloudState);
-    toast('<b>SYNCED FROM CLOUD</b><br>Welcome back, Hunter.');
-    return;
-  }
-  if(statesAreDifferent(state, cloudState)){
-    showSyncConflictModal(state, cloudState,
-      async ()=>{ await pushLocalToCloud(); toast("Kept this device's progress — cloud updated to match."); },
-      ()=>{ applyCloudState(cloudState); toast('<b>SYNCED FROM CLOUD</b><br>This device now matches your cloud progress.'); }
-    );
-    return;
-  }
-  // Already effectively identical — nothing to resolve, just keep the cloud fresh.
-  await pushLocalToCloud();
-}
+async function resolveSyncOnSignIn(){ return safeSync('signin'); }
 
 function friendlyAuthError(err){
   const map = {
@@ -5238,11 +6167,19 @@ let cloudSyncMode = 'signin'; // 'signin' | 'signup', toggled by the choice-grid
 
 function initCloudSync(){
   whenCloudSyncReady(()=>{
+    document.addEventListener('visibilitychange', ()=>{
+      if(!CloudSync.getUser()) return;
+      if(document.visibilityState === 'visible'){ safeSync('visible'); }
+      else if(syncReady){ clearTimeout(cloudPushTimer); pushLocalToCloud(); } // best-effort flush as you leave
+    });
+    window.addEventListener('online', ()=>{ if(CloudSync.getUser()) safeSync('online'); });
     CloudSync.onAuthChange(user => {
+      syncReady = false; // re-earned by safeSync() below
       renderCloudSyncUI(user);
       manageCloudSubscription(user);
-      lbLastSig = null;
-      if(user) scheduleLeaderboardPush();
+      if(user) safeSync('open'); else releasePenaltyHold();
+      lbLastSig = null; hunterLastSig = null; guildLastSig = null;
+      if(user){ scheduleLeaderboardPush(); setTimeout(()=>refreshSocialBadge(true), 4000); } else applySocialBadge(0);
       if(document.getElementById('view-social').classList.contains('active')) renderSocialView(true);
     });
   });
@@ -5316,9 +6253,11 @@ document.getElementById('cloudsync-now-btn').addEventListener('click', async ()=
   if(!window.CloudSync){ toast('Cloud Sync is still loading — try again in a second', 'danger'); return; }
   const btn = document.getElementById('cloudsync-now-btn');
   btn.disabled = true; btn.textContent = 'Syncing…';
-  await pushLocalToCloud();
+  const r = await safeSync('manual'); // compares with the cloud first — never a blind overwrite
   btn.disabled = false; btn.textContent = 'Sync Now';
-  toast("<b>SYNCED</b><br>This device's progress is backed up");
+  if(r === 'pushed') toast("<b>SYNCED</b><br>This device's progress is backed up");
+  else if(r === 'in-sync') toast('<b>ALL UP TO DATE</b><br>This device matches the cloud');
+  else if(r === 'busy') toast('Sync already in progress…');
 });
 document.getElementById('cloudsync-signout-btn').addEventListener('click', async ()=>{
   if(!window.CloudSync) return;
@@ -5328,6 +6267,8 @@ document.getElementById('cloudsync-signout-btn').addEventListener('click', async
 
 /* ======================= INIT ======================= */
 function init(){
+  penaltyHold = everSyncedOnThisDevice(); // this device syncs: compare with the cloud before applying missed-day penalties
+  if(penaltyHold) setTimeout(()=>{ if(!syncConflictOpen) releasePenaltyHold(); }, 4500); // offline / slow: don't wait forever
   syncActivityDropdownForRole();
   initCloudSync();
   if(state.onboarded){
@@ -5335,6 +6276,7 @@ function init(){
     document.getElementById('awaken').style.display = 'none';
     renderAll();
     maybeAskHealth();
+    maybeShowLbIntro();
   } else {
     document.getElementById('onboarding').style.display = 'flex';
     showObStep(0);
